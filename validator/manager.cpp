@@ -3389,10 +3389,15 @@ void ValidatorManagerImpl::prepare_stats(td::Promise<std::vector<std::pair<std::
                                              << ", Date: " << GitMetadata::CommitDate());
   for (int iter = 0; iter < 2; ++iter) {
     td::StringBuilder sb;
-    td::uint32 total = 0;
+    td::uint64 total = 0;
+    // Multiple query IDs can share the same exported label (notably "unknown").
+    std::map<std::string, td::uint64> by_name;
     for (const auto &p : (iter ? total_ls_queries_error_ : total_ls_queries_ok_)) {
-      sb << lite_query_name_by_id(p.first) << ":" << p.second << " ";
+      by_name[lite_query_name_by_id(p.first)] += p.second;
       total += p.second;
+    }
+    for (const auto &[name, count] : by_name) {
+      sb << name << ":" << count << " ";
     }
     sb << "TOTAL:" << total;
     vec.emplace_back(PSTRING() << "total.ls_queries_" << (iter ? "error" : "ok"), sb.as_cslice().str());
