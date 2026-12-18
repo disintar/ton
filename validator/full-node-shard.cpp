@@ -185,8 +185,7 @@ void FullNodeShardImpl::create_overlay() {
   overlay::OverlayOptions opts;
   opts.name_ = "shard" + shard_.to_str();
   opts.announce_self_ = active_;
-  opts.max_neighbours_ = 32;
-  LOG(WARNING) << "[public-peers] shard=" << shard_.to_str() << " gossip_target=" << opts.max_neighbours_
+  LOG(WARNING) << "[public-peers] shard=" << shard_.to_str() << " peer_limit=" << opts.max_peers_
                << " download_candidates_limit=" << max_neighbours();
   opts.broadcast_speed_multiplier_ = opts_.public_broadcast_speed_multiplier_;
   opts.overlay_chain_ = shard_.is_masterchain() ? overlay::OverlayChain::master : overlay::OverlayChain::shard;

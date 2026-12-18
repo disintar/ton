@@ -71,14 +71,6 @@ bool write_jsonl(std::ofstream &file, const T &value, const char *name) {
 }  // namespace
 
 static const double INACTIVE_SHARD_TTL = (double)overlay::Overlays::overlay_peer_ttl() + 60.0;
-static constexpr double MAX_PUBLIC_OVERLAY_WARMUP_PERIOD = 600.0;
-static constexpr double PUBLIC_OVERLAY_WARMUP_ELECTION_FRACTION = 0.8;
-
-static constexpr double public_overlay_warmup_period(double elections_end_before) {
-  double election_aware_period = elections_end_before * PUBLIC_OVERLAY_WARMUP_ELECTION_FRACTION;
-  return std::min(MAX_PUBLIC_OVERLAY_WARMUP_PERIOD, election_aware_period);
-}
-
 void log_fullnode_overlay_sync_stage(CustomOverlaySyncKind kind, const BlockIdExt &id, const char *stage,
                                      const char *source, const char *result, std::string reason,
                                      std::string overlay = "-", std::string local = "-", long long elapsed_ms = -1) {
@@ -575,37 +567,8 @@ void FullNodeImpl::set_public_overlays_enabled(bool enabled) {
 }
 
 void FullNodeImpl::update_public_overlay_mode(double protected_overlay_authority_until) {
-  if (!client_.empty()) {
-    return;
-  }
-  enable_public_overlays_at_ = td::Timestamp::never();
-  bool is_validator_or_collator = !local_keys_.empty() || !local_collator_nodes_.empty();
-  if (opts_.public_rebroadcast_enabled_ || !is_validator_or_collator) {
-    set_public_overlays_enabled(true);
-    return;
-  }
-  if (last_masterchain_state_.is_null()) {
-    return;
-  }
-
-  double warmup_period = MAX_PUBLIC_OVERLAY_WARMUP_PERIOD;
-  auto elections_end_before = last_masterchain_state_->get_validator_elections_end_before();
-  if (elections_end_before.is_error()) {
-    LOG(ERROR) << "Failed to read validator election configuration: " << elections_end_before.move_as_error()
-               << "; using default public overlay warmup period";
-  } else {
-    // elections_end_before is the interval from the election close to the validator-cycle boundary.
-    warmup_period = public_overlay_warmup_period(static_cast<double>(elections_end_before.move_as_ok()));
-  }
-
-  double enable_public_overlays_at = protected_overlay_authority_until - warmup_period;
-  if (enable_public_overlays_at > td::Clocks::system()) {
-    set_public_overlays_enabled(true);
-    enable_public_overlays_at_ = td::Timestamp::at_unix(enable_public_overlays_at);
-    alarm_timestamp().relax(enable_public_overlays_at_);
-  } else {
-    set_public_overlays_enabled(true);
-  }
+  // The shard actor owns the next-block loop, including while protected peers are available.
+  set_public_overlays_enabled(true);
 }
 
 void FullNodeImpl::update_protected_and_public_overlays() {

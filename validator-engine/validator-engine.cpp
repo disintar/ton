@@ -6491,7 +6491,6 @@ int main(int argc, char *argv[]) {
         return td::Status::OK();
       });
   p.add_alias("broadcast-speed-fast-sync", "broadcast-speed-protected");
-  p.add_option('\0', "broadcast-speed-catchain", "deprecated", [&](td::Slice) {});
   p.add_option(
       '\0', "permanent-celldb",
       "disable garbage collection in CellDb. This improves performance on archival nodes (once enabled, this option "
@@ -6528,6 +6527,7 @@ int main(int argc, char *argv[]) {
                          });
                          return td::Status::OK();
                        });
+  using namespace std::literals::string_literals;
   for (size_t iter = 0; iter < 3; ++iter) {
     static const char *suffixes[3] = {"", "-protected", "-custom"};
     const char *suffix = suffixes[iter];
