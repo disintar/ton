@@ -439,12 +439,12 @@ void DownloadArchiveSlice::try_download(int index){
   }
   if (client_.empty()) {
     if (use_sender_for_prepare_query_) {
-      td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
+      td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
                               "get_archive_info", std::move(P), td::Timestamp::in(5.0), std::move(q),
-                              adnl::Adnl::huge_packet_max_size(), rldp_);
+                              adnl::Adnl::huge_packet_max_size());
     } else {
       td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                              "get_archive_info", std::move(P), td::Timestamp::in(5.0), std::move(q));
+                              "get_archive_info", std::move(P), td::Timestamp::in(5.0), std::move(q), adnl::Adnl::huge_packet_max_size());
     }
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_archive_info",
@@ -492,9 +492,9 @@ void DownloadArchiveSlice::try_download_parallel() {
       q = create_serialize_tl_object<ton_api::tonNode_getShardArchiveInfo>(masterchain_seqno_,
                                                                            create_tl_shard_id(shard_prefix_));
     }
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, peer, local_id_, overlay_id_,
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, peer, local_id_, overlay_id_,
                             "get_archive_info", std::move(P), td::Timestamp::in(5.0), std::move(q),
-                            adnl::Adnl::huge_packet_max_size(), rldp_);
+                            adnl::Adnl::huge_packet_max_size());
   }
 }
 
@@ -723,12 +723,12 @@ void DownloadArchiveSlice::get_archive_slice() {
   auto q = create_serialize_tl_object<ton_api::tonNode_getArchiveSlice>(archive_id_, offset_, slice_size());
   if (client_.empty()) {
     if (use_sender_for_slice_query_) {
-      td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
+      td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
                               "get_archive_slice", std::move(P), td::Timestamp::in(chunk_timeout), std::move(q),
-                              slice_size() + 1024, rldp_);
+                              slice_size() + 1024);
     } else {
       td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                              "get_archive_slice", std::move(P), td::Timestamp::in(chunk_timeout), std::move(q));
+                              "get_archive_slice", std::move(P), td::Timestamp::in(chunk_timeout), std::move(q), adnl::Adnl::huge_packet_max_size());
     }
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_archive_slice",

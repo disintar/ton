@@ -27,7 +27,7 @@ if (TARGET mhd)
   add_dependencies(validator-engine mhd)
 endif()
 target_link_libraries(validator-engine metrics overlay tdutils tdactor adnl tl_api dht
-  rldp2 quic full-node validator ton_validator validator
+  quic full-node validator ton_validator validator
   fift-lib memprof git ${JEMALLOC_LIBRARIES} ${MHD_LIBRARY} ${MHD_STATIC_LIBRARIES})
 
 target_include_directories(validator-engine PUBLIC ${MHD_INCLUDE_DIR})

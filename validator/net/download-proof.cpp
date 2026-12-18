@@ -176,7 +176,7 @@ void DownloadProof::got_node_to_download(adnl::AdnlNodeIdShort node) {
 
   if (client_.empty()) {
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                            "get_prepare", std::move(P), td::Timestamp::in(1.0), std::move(query));
+                            "get_prepare", std::move(P), td::Timestamp::in(1.0), std::move(query), adnl::Adnl::huge_packet_max_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                             create_serialize_tl_object_suffix<ton_api::tonNode_query>(std::move(query)),
@@ -213,9 +213,9 @@ void DownloadProof::got_block_proof_description(td::BufferSlice proof_descriptio
               query = create_serialize_tl_object<ton_api::tonNode_downloadKeyBlockProof>(create_tl_block_id(block_id_));
             }
             if (client_.empty()) {
-              td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_,
+              td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_,
                                       overlay_id_, "download block proof", std::move(P), td::Timestamp::in(3.0),
-                                      std::move(query), FullNode::max_proof_size(), rldp_);
+                                      std::move(query), FullNode::max_proof_size());
             } else {
               td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                                       create_serialize_tl_object_suffix<ton_api::tonNode_query>(std::move(query)),
@@ -247,9 +247,9 @@ void DownloadProof::download_proof_link() {
                    : create_serialize_tl_object<ton_api::tonNode_downloadBlockProofLink>(create_tl_block_id(block_id_));
   auto deadline = std::min(timeout_, td::Timestamp::in(3.0));
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
                             "download block proof link", std::move(P), deadline, std::move(query),
-                            FullNode::max_proof_size(), rldp_);
+                            FullNode::max_proof_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "download block proof link",
                             create_serialize_tl_object_suffix<ton_api::tonNode_query>(std::move(query)), deadline,

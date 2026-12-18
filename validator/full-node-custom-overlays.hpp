@@ -34,23 +34,13 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   void archive_peer_result(adnl::AdnlNodeIdShort peer, ArchivePeerResult result) {
     archive_peer_history_.record(peer, result, td::Time::now());
   }
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcast &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressed &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 &query);
-  void process_block_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query, double received_at = 0.0);
-
-  void obtain_state_for_decompression(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 query,
-                                      BlockPropagationTrace trace);
-  void process_block_broadcast_with_state(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 query,
-                                          td::Ref<ShardState> state, BlockPropagationTrace trace);
-
+  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockFinalityBroadcast &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_externalMessageBroadcast &query);
 
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcast &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressed &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressedV2 &query);
   void process_block_candidate_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_newShardBlockBroadcast &query);
 
   void process_query(adnl::AdnlNodeIdShort src, ton_api::tonNode_getArchiveInfo &query,
                      td::Promise<td::BufferSlice> promise);
@@ -83,10 +73,9 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
 
   void send_external_message(td::BufferSlice data);
-  void send_broadcast(BlockBroadcast broadcast);
+  void send_block_finality_broadcast(BlockFinalityBroadcast finality);
   void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                             td::BufferSlice data);
-  void send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data);
   void download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                       td::Promise<ReceivedBlock> promise);
   void download_block_after(BlockIdExt id, BlockIdExt prev_id, td::uint32 priority, td::Timestamp timeout,
@@ -116,7 +105,7 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   FullNodeCustomOverlay(adnl::AdnlNodeIdShort local_id, CustomOverlayParams params, FileHash zero_state_file_hash,
                         FullNodeOptions opts, td::actor::ActorId<keyring::Keyring> keyring,
                         td::actor::ActorId<adnl::Adnl> adnl, td::actor::ActorId<quic::QuicSender> quic,
-                        td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<overlay::Overlays> overlays,
+                        td::actor::ActorId<overlay::Overlays> overlays,
                         td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                         td::actor::ActorId<FullNode> full_node, std::shared_ptr<RateLimiter<>> limiter)
       : local_id_(local_id)
@@ -125,18 +114,17 @@ class FullNodeCustomOverlay : public td::actor::Actor {
       , msg_senders_(std::move(params.msg_senders_))
       , block_senders_(std::move(params.block_senders_))
       , sender_shards_(std::move(params.sender_shards_))
-      , use_quic_(params.use_quic_)
+      , accept_queries_(std::move(params.accept_queries_))
       , zero_state_file_hash_(zero_state_file_hash)
       , opts_(opts)
       , keyring_(keyring)
       , adnl_(adnl)
       , quic_(quic)
-      , rldp2_(rldp2)
       , overlays_(overlays)
       , validator_manager_(validator_manager)
       , full_node_(full_node)
       , limiter_(std::move(limiter)) {
-    adnl_sender_ = (use_quic_ ? td::actor::ActorId<adnl::AdnlSenderEx>{quic_} : rldp2_);
+    adnl_sender_ = quic_;
   }
 
  private:
@@ -146,20 +134,18 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   std::map<adnl::AdnlNodeIdShort, int> msg_senders_;
   std::set<adnl::AdnlNodeIdShort> block_senders_;
   std::vector<ShardIdFull> sender_shards_;
-  bool use_quic_ = false;
+  std::set<adnl::AdnlNodeIdShort> accept_queries_;
   FileHash zero_state_file_hash_;
   FullNodeOptions opts_;
 
   td::actor::ActorId<keyring::Keyring> keyring_;
   td::actor::ActorId<adnl::Adnl> adnl_;
   td::actor::ActorId<quic::QuicSender> quic_;
-  td::actor::ActorId<rldp2::Rldp> rldp2_;
   td::actor::ActorId<adnl::AdnlSenderEx> adnl_sender_;
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<FullNode> full_node_;
   std::shared_ptr<RateLimiter<>> limiter_;
-  adnl::PeersMtuGuard peers_mtu_guard_;
   struct DownloadPeerHealth {
     double cooldown_until = 0.0;
     double latency = 1.0;
@@ -177,12 +163,10 @@ class FullNodeCustomOverlay : public td::actor::Actor {
   bool inited_ = false;
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;
-  td::LRUCache<BlockIdExt, td::uint32> received_block_broadcasts_{512};
   td::LRUCache<BlockIdExt, td::Unit> received_block_candidates_{512};
 
   ArchivePeerHistory<adnl::AdnlNodeIdShort> archive_peer_history_;
   std::vector<adnl::AdnlNodeIdShort> custom_download_peers(BlockIdExt next_after = {}) const;
-  bool mark_block_broadcast_received(BlockIdExt block_id, bool final);
   bool mark_block_candidate_received(BlockIdExt block_id);
   void prewarm_archive_peers();
   void download_block_from_custom_peers(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,

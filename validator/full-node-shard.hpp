@@ -30,7 +30,6 @@
 #include "full-node-shard.h"
 #include "rate-limiter.h"
 #include "net/archive-peer-selection.h"
-#include "public-overlay-transport.h"
 #include "td/utils/Time.h"
 
 namespace ton {
@@ -84,10 +83,10 @@ class FullNodeShardImpl : public FullNodeShard {
     return 1;
   }
   static constexpr td::uint32 proto_version_major() {
-    return 3;
+    return FullNode::PROTO_VERSION_MAJOR;
   }
   static constexpr td::uint32 proto_version_minor() {
-    return 3;
+    return FullNode::PROTO_VERSION_MINOR;
   }
   static constexpr td::uint32 max_neighbours() {
     return 64;
@@ -163,26 +162,12 @@ class FullNodeShardImpl : public FullNodeShard {
   void receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice query, td::Promise<td::BufferSlice> promise);
   void receive_message(adnl::AdnlNodeIdShort src, td::BufferSlice data);
 
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcast &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressed &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 &query);
-  void process_block_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query);
-  void obtain_state_for_decompression(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 query);
-  void process_block_broadcast_with_state(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 query,
-                                          td::Ref<ShardState> state);
-
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_externalMessageBroadcast &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_blockFinalityBroadcast &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_newShardBlockBroadcast &query);
-  void process_broadcast(PublicKeyHash src, ton_api::tonNode_outMsgQueueProofBroadcast &query) {
-    LOG(ERROR) << "Ignore outMsgQueueProofBroadcast";
-  }
-
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcast &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressed &query);
   void process_broadcast(PublicKeyHash src, ton_api::tonNode_newBlockCandidateBroadcastCompressedV2 &query);
   void process_block_candidate_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query);
-  bool mark_block_broadcast_received(BlockIdExt block_id, bool final);
   bool mark_block_candidate_received(BlockIdExt block_id);
 
   void receive_broadcast(PublicKeyHash src, td::BufferSlice query);
@@ -196,7 +181,6 @@ class FullNodeShardImpl : public FullNodeShard {
   void send_external_message(td::BufferSlice data) override;
   void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                             td::BufferSlice data) override;
-  void send_broadcast(BlockBroadcast broadcast) override;
   void send_block_finality_broadcast(BlockFinalityBroadcast finality) override;
 
   void download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
@@ -276,7 +260,7 @@ class FullNodeShardImpl : public FullNodeShard {
   FullNodeShardImpl(ShardIdFull shard, PublicKeyHash local_id, adnl::AdnlNodeIdShort adnl_id,
                     FileHash zero_state_file_hash, FullNodeOptions opts, std::shared_ptr<RateLimiter<>> limiter,
                     td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-                    td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<quic::QuicSender> quic,
+                    td::actor::ActorId<quic::QuicSender> quic,
                     td::actor::ActorId<overlay::Overlays> overlays,
                     td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                     td::actor::ActorId<adnl::AdnlExtClient> client, td::actor::ActorId<FullNode> full_node,
@@ -297,9 +281,7 @@ class FullNodeShardImpl : public FullNodeShard {
   FileHash zero_state_file_hash_;
 
   td::actor::ActorId<adnl::Adnl> adnl_;
-  td::actor::ActorId<rldp2::Rldp> rldp2_;
   td::actor::ActorId<quic::QuicSender> quic_;
-  td::actor::ActorOwn<PublicOverlayTransport> public_transport_;
   td::actor::ActorId<overlay::Overlays> overlays_;
   td::actor::ActorId<ValidatorManagerInterface> validator_manager_;
   td::actor::ActorId<adnl::AdnlExtClient> client_;
@@ -307,7 +289,6 @@ class FullNodeShardImpl : public FullNodeShard {
 
   overlay::OverlayIdFull overlay_id_full_;
   overlay::OverlayIdShort overlay_id_;
-  td::LRUCache<BlockIdExt, td::uint32> received_block_broadcasts_{512};
   td::LRUCache<BlockIdExt, td::Unit> received_block_candidates_{512};
   td::Timestamp sync_completed_at_;
 

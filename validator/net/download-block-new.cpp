@@ -173,9 +173,9 @@ void DownloadBlockNew::got_node_to_download(adnl::AdnlNodeIdShort node) {
                           : create_serialize_tl_object<ton_api::tonNode_downloadBlockFull>(create_tl_block_id(block_id_));
   const char *query_name = request_after_.is_valid() ? "get_next_blocks" : "get_block_full";
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
                             query_name, std::move(P), timeout_, std::move(q),
-                            FullNode::max_proof_size() + FullNode::max_block_size() + 128, rldp_);
+                            FullNode::max_proof_size() + FullNode::max_block_size() + 128);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, query_name,
                             create_serialize_tl_object_suffix<ton_api::tonNode_query>(std::move(q)),

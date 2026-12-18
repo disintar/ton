@@ -129,7 +129,6 @@ class ValidatorManagerImpl : public ValidatorManager {
   void on_next_masterchain_block(ReceivedBlock block, td::Promise<BlockHandle> promise) override;
   void new_block_broadcast(BlockBroadcast broadcast, bool signatures_checked, td::Promise<td::Unit> promise,
                            bool from_custom_overlay = false) override;
-  void validate_block_broadcast_signatures(BlockBroadcast broadcast, td::Promise<td::Unit> promise) override;
   void wait_state_by_prev_blocks(BlockIdExt block_id, std::vector<BlockIdExt> prev_blocks,
                                  td::Promise<td::Ref<ShardState>> promise) override;
 
@@ -302,9 +301,6 @@ class ValidatorManagerImpl : public ValidatorManager {
   }
   void send_ihr_message(td::Ref<IhrMessage> message) override {
     new_ihr_message(message->serialize());
-  }
-  void send_top_shard_block_description(td::Ref<ShardTopBlockDescription> desc) override;
-  void send_block_broadcast(BlockBroadcast broadcast, int mode) override {
   }
   void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {
   }

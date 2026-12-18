@@ -32,104 +32,20 @@
 
 namespace ton::validator::fullnode {
 
-static td::Result<td::BufferSlice> serialize_block_broadcast_v2(const BlockBroadcast& broadcast,
-                                                                std::string called_from) {
-  size_t total_signatures_size = broadcast.sig_set->get_size() * 96;
-
-  TRY_RESULT(data_root, vm::std_boc_deserialize(broadcast.data));
-
-  auto t_compression_start = td::Time::now();
-  vm::CompressionAlgorithm algorithm = vm::CompressionAlgorithm::ImprovedStructureLZ4;
-
-  td::BufferSlice compressed_data;
-  TRY_RESULT_ASSIGN(compressed_data, vm::boc_compress({data_root}, algorithm));
-  size_t compressed_size = compressed_data.size();
-  TRY_RESULT(algorithm_name, vm::boc_get_algorithm_name(compressed_data));
-  VLOG(FULL_NODE_DEBUG) << "Compressing block broadcast V2: "
-                        << broadcast.data.size() + broadcast.proof.size() + total_signatures_size << " -> "
-                        << compressed_data.size() + broadcast.proof.size() + total_signatures_size;
-  auto res = create_serialize_tl_object<ton_api::tonNode_blockBroadcastCompressedV2>(
-      create_tl_block_id(broadcast.block_id), broadcast.sig_set->tl(), 0, broadcast.proof.clone(),
-      std::move(compressed_data));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark serialize_block_broadcast block_id=" << broadcast.block_id
-                            << " called_from=" << called_from << " time_sec=" << (td::Time::now() - t_compression_start)
-                            << " compression=" << "compressedV2" << algorithm_name << " original_size="
-                            << broadcast.data.size() + broadcast.proof.size() + total_signatures_size
-                            << " compressed_size=" << compressed_size + broadcast.proof.size() + total_signatures_size;
-  return res;
-}
-
-td::Result<td::BufferSlice> serialize_block_broadcast(const BlockBroadcast& broadcast, std::string called_from) {
-  if (!broadcast.sig_set->is_ordinary()) {
-    return serialize_block_broadcast_v2(broadcast, std::move(called_from));
-  }
-  std::vector<tl_object_ptr<ton_api::tonNode_blockSignature>> sigs = broadcast.sig_set->tl_legacy();
-  size_t total_signatures_size = sigs.size() * 96;
-
-  TRY_RESULT(proof_root, vm::std_boc_deserialize(broadcast.proof));
-  TRY_RESULT(data_root, vm::std_boc_deserialize(broadcast.data));
-
-  auto t_compression_start = td::Time::now();
-  TRY_RESULT(boc, vm::std_boc_serialize_multi({proof_root, data_root}, 2));
-  td::BufferSlice data =
-      create_serialize_tl_object<ton_api::tonNode_blockBroadcastCompressed_data>(std::move(sigs), std::move(boc));
-  td::BufferSlice compressed = td::lz4_compress(data);
-  size_t compressed_size = compressed.size();
-  VLOG(FULL_NODE_DEBUG) << "Compressing block broadcast: "
-                        << broadcast.data.size() + broadcast.proof.size() + total_signatures_size << " -> "
-                        << compressed.size();
-  auto res = create_serialize_tl_object<ton_api::tonNode_blockBroadcastCompressed>(
-      create_tl_block_id(broadcast.block_id), broadcast.sig_set->get_catchain_seqno(),
-      broadcast.sig_set->get_validator_set_hash(), 0, std::move(compressed));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark serialize_block_broadcast block_id=" << broadcast.block_id
-                            << " called_from=" << called_from << " time_sec=" << (td::Time::now() - t_compression_start)
-                            << " compression=" << "compressed"
-                            << " original_size="
-                            << broadcast.data.size() + broadcast.proof.size() + total_signatures_size
-                            << " compressed_size=" << compressed_size;
-  return res;
-}
-
-static td::Result<BlockBroadcast> deserialize_block_broadcast(ton_api::tonNode_blockBroadcast& f,
-                                                              std::string called_from) {
-  auto block_id = create_block_id(f.id_);
-  auto t_decompression_start = td::Time::now();
-
-  td::Ref<block::BlockSignatureSet> sig_set =
-      block::BlockSignatureSet::fetch(f.signatures_, f.catchain_seqno_, f.validator_set_hash_);
-  auto result = BlockBroadcast{block_id, std::move(sig_set), std::move(f.data_), std::move(f.proof_),
-                               BlockPropagationTrace{}};
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_broadcast block_id=" << block_id.to_str()
-                            << " called_from=" << called_from
-                            << " time_sec=" << (td::Time::now() - t_decompression_start) << " compression=" << "none"
-                            << " compressed_size="
-                            << result.data.size() + result.proof.size() + f.signatures_.size() * 96;
+td::Result<BlockIdExt> get_block_candidate_broadcast_id(ton_api::tonNode_Broadcast& obj) {
+  td::Result<BlockIdExt> result;
+  ton_api::downcast_call(obj, td::overloaded(
+                                  [&](ton_api::tonNode_newBlockCandidateBroadcast& f) {
+                                    result = create_block_id(f.id_);
+                                  },
+                                  [&](ton_api::tonNode_newBlockCandidateBroadcastCompressed& f) {
+                                    result = create_block_id(f.id_);
+                                  },
+                                  [&](ton_api::tonNode_newBlockCandidateBroadcastCompressedV2& f) {
+                                    result = create_block_id(f.id_);
+                                  },
+                                  [&](auto&) { result = td::Status::Error("unknown candidate broadcast type"); }));
   return result;
-}
-
-static td::Result<BlockBroadcast> deserialize_block_broadcast(ton_api::tonNode_blockBroadcastCompressed& f,
-                                                              int max_decompressed_size, std::string called_from) {
-  auto block_id = create_block_id(f.id_);
-  auto t_decompression_start = td::Time::now();
-
-  TRY_RESULT(decompressed, td::lz4_decompress(f.compressed_, max_decompressed_size));
-  TRY_RESULT(f2, fetch_tl_object<ton_api::tonNode_blockBroadcastCompressed_data>(decompressed, true));
-  td::Ref<block::BlockSignatureSet> sig_set =
-      block::BlockSignatureSet::fetch(f2->signatures_, f.catchain_seqno_, f.validator_set_hash_);
-  TRY_RESULT(roots, vm::std_boc_deserialize_multi(f2->proof_data_, 2));
-  if (roots.size() != 2) {
-    return td::Status::Error("expected 2 roots in boc");
-  }
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_broadcast block_id=" << block_id
-                            << " called_from=" << called_from
-                            << " time_sec=" << (td::Time::now() - t_decompression_start)
-                            << " compression=" << "compressed"
-                            << " compressed_size=" << f.compressed_.size();
-  TRY_RESULT(proof, vm::std_boc_serialize(roots[0], 0));
-  TRY_RESULT(data, vm::std_boc_serialize(roots[1], 31));
-  VLOG(FULL_NODE_DEBUG) << "Decompressing block broadcast: " << f.compressed_.size() << " -> "
-                        << data.size() + proof.size() + f2->signatures_.size() * 96;
-  return BlockBroadcast{block_id, std::move(sig_set), std::move(data), std::move(proof), BlockPropagationTrace{}};
 }
 
 td::Result<std::vector<BlockIdExt>> extract_prev_blocks_from_proof(td::Slice proof, const BlockIdExt& block_id) {
@@ -158,16 +74,6 @@ td::Result<std::vector<BlockIdExt>> extract_prev_blocks_from_proof(td::Slice pro
   return prev_blocks;
 }
 
-td::Result<bool> need_state_for_decompression(ton_api::tonNode_Broadcast& broadcast) {
-  td::Result<bool> result;
-  ton_api::downcast_call(broadcast, td::overloaded(
-                                        [&](ton_api::tonNode_blockBroadcastCompressedV2& f) {
-                                          result = vm::boc_need_state_for_decompression(f.data_compressed_);
-                                        },
-                                        [&](auto&) { result = false; }));
-  return result;
-}
-
 td::Result<bool> need_state_for_decompression(ton_api::tonNode_DataFull& data_full) {
   td::Result<bool> result;
   ton_api::downcast_call(data_full, td::overloaded(
@@ -178,108 +84,6 @@ td::Result<bool> need_state_for_decompression(ton_api::tonNode_DataFull& data_fu
   return result;
 }
 
-BlockBroadcast get_block_broadcast_without_data(const ton_api::tonNode_blockBroadcastCompressedV2& f) {
-  td::Ref<block::BlockSignatureSet> sig_set = block::BlockSignatureSet::fetch(f.signature_set_);
-  return BlockBroadcast{create_block_id(f.id_), sig_set, td::BufferSlice(), f.proof_.clone(),
-                        BlockPropagationTrace{}};
-}
-
-td::Result<BlockIdExt> get_block_broadcast_id(ton_api::tonNode_Broadcast& obj) {
-  td::Result<BlockIdExt> result;
-  ton_api::downcast_call(obj, td::overloaded(
-                                  [&](ton_api::tonNode_blockBroadcast& f) { result = create_block_id(f.id_); },
-                                  [&](ton_api::tonNode_blockBroadcastCompressed& f) {
-                                    result = create_block_id(f.id_);
-                                  },
-                                  [&](ton_api::tonNode_blockBroadcastCompressedV2& f) {
-                                    result = create_block_id(f.id_);
-                                  },
-                                  [&](auto&) { result = td::Status::Error("unknown broadcast type"); }));
-  return result;
-}
-
-td::Result<BlockIdExt> get_block_candidate_broadcast_id(ton_api::tonNode_Broadcast& obj) {
-  td::Result<BlockIdExt> result;
-  ton_api::downcast_call(obj, td::overloaded(
-                                  [&](ton_api::tonNode_newBlockCandidateBroadcast& f) {
-                                    result = create_block_id(f.id_);
-                                  },
-                                  [&](ton_api::tonNode_newBlockCandidateBroadcastCompressed& f) {
-                                    result = create_block_id(f.id_);
-                                  },
-                                  [&](ton_api::tonNode_newBlockCandidateBroadcastCompressedV2& f) {
-                                    result = create_block_id(f.id_);
-                                  },
-                                  [&](auto&) { result = td::Status::Error("unknown candidate broadcast type"); }));
-  return result;
-}
-
-bool block_broadcast_has_final_signature_set(ton_api::tonNode_Broadcast& obj) {
-  bool result = false;
-  ton_api::downcast_call(obj, td::overloaded(
-                                  [&](ton_api::tonNode_blockBroadcast& f) {
-                                    auto sig_set =
-                                        block::BlockSignatureSet::fetch(f.signatures_, f.catchain_seqno_,
-                                                                        f.validator_set_hash_);
-                                    result = !sig_set.is_null() && sig_set->is_final();
-                                  },
-                                  [&](ton_api::tonNode_blockBroadcastCompressedV2& f) {
-                                    auto sig_set = block::BlockSignatureSet::fetch(f.signature_set_);
-                                    result = !sig_set.is_null() && sig_set->is_final();
-                                  },
-                                  [&](auto&) {}));
-  return result;
-}
-
-bool block_broadcast_signature_set_visible(ton_api::tonNode_Broadcast& obj) {
-  bool result = false;
-  ton_api::downcast_call(obj, td::overloaded([&](ton_api::tonNode_blockBroadcast&) { result = true; },
-                                             [&](ton_api::tonNode_blockBroadcastCompressedV2&) { result = true; },
-                                             [&](auto&) {}));
-  return result;
-}
-
-static td::Result<BlockBroadcast> deserialize_block_broadcast(ton_api::tonNode_blockBroadcastCompressedV2& f,
-                                                              int max_decompressed_size, std::string called_from,
-                                                              td::Ref<vm::Cell> state) {
-  auto block_id = create_block_id(f.id_);
-  auto t_decompression_start = td::Time::now();
-
-  td::Ref<block::BlockSignatureSet> sig_set = block::BlockSignatureSet::fetch(f.signature_set_);
-  size_t total_signatures_size = sig_set->get_size() * 96;
-  TRY_RESULT(roots, vm::boc_decompress(f.data_compressed_, max_decompressed_size, state));
-  if (roots.size() != 1) {
-    return td::Status::Error("expected 1 root in boc");
-  }
-  if (roots[0]->get_level() > 0) {
-    return td::Status::Error("expected nonzero level root");
-  }
-  TRY_RESULT(algorithm_name, vm::boc_get_algorithm_name(f.data_compressed_));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_broadcast block_id=" << block_id
-                            << " called_from=" << called_from
-                            << " time_sec=" << (td::Time::now() - t_decompression_start)
-                            << " compression=" << "compressedV2_" << algorithm_name << " compressed_size="
-                            << f.data_compressed_.size() + f.proof_.size() + total_signatures_size;
-  TRY_RESULT(data, vm::std_boc_serialize(roots[0], 31));
-  return BlockBroadcast{create_block_id(f.id_), sig_set, std::move(data), std::move(f.proof_),
-                        BlockPropagationTrace{}};
-}
-
-td::Result<BlockBroadcast> deserialize_block_broadcast(ton_api::tonNode_Broadcast& obj, int max_decompressed_data_size,
-                                                       std::string called_from, td::Ref<vm::Cell> state) {
-  td::Result<BlockBroadcast> B;
-  ton_api::downcast_call(
-      obj, td::overloaded([&](ton_api::tonNode_blockBroadcast& f) { B = deserialize_block_broadcast(f, called_from); },
-                          [&](ton_api::tonNode_blockBroadcastCompressed& f) {
-                            B = deserialize_block_broadcast(f, max_decompressed_data_size, called_from);
-                          },
-                          [&](ton_api::tonNode_blockBroadcastCompressedV2& f) {
-                            B = deserialize_block_broadcast(f, max_decompressed_data_size, called_from, state);
-                          },
-                          [&](auto&) { B = td::Status::Error("unknown broadcast type"); }));
-  return B;
-}
-
 td::Result<tl_object_ptr<ton_api::tonNode_DataFull>> serialize_block_full_obj(const BlockIdExt& id, td::Slice proof,
                                                                               td::Slice data, bool is_proof_link,
                                                                               bool compression_enabled) {
@@ -287,10 +91,10 @@ td::Result<tl_object_ptr<ton_api::tonNode_DataFull>> serialize_block_full_obj(co
     auto t_compression_start = td::Time::now();
     auto res = create_tl_object<ton_api::tonNode_dataFull>(create_tl_block_id(id), td::BufferSlice(proof),
                                                            td::BufferSlice(data), is_proof_link);
-    VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark serialize_block_full block_id=" << id
-                              << " time_sec=" << (td::Time::now() - t_compression_start) << " compression=" << "none"
-                              << " original_size=" << data.size() + proof.size()
-                              << " compressed_size=" << data.size() + proof.size();
+    VLOG(full_node, WARNING) << "Broadcast_benchmark serialize_block_full block_id=" << id
+                             << " time_sec=" << (td::Time::now() - t_compression_start) << " compression=" << "none"
+                             << " original_size=" << data.size() + proof.size()
+                             << " compressed_size=" << data.size() + proof.size();
     return res;
   }
   TRY_RESULT(proof_root, vm::std_boc_deserialize(proof));
@@ -299,14 +103,12 @@ td::Result<tl_object_ptr<ton_api::tonNode_DataFull>> serialize_block_full_obj(co
   TRY_RESULT(boc, vm::std_boc_serialize_multi({proof_root, data_root}, 2));
   td::BufferSlice compressed = td::lz4_compress(boc);
   size_t compressed_size = compressed.size();
-  VLOG(FULL_NODE_DEBUG) << "Compressing block full: " << data.size() + proof.size() << " -> " << compressed.size();
+  VLOG(full_node, DEBUG) << "Compressing block full: " << data.size() + proof.size() << " -> " << compressed.size();
   auto res = create_tl_object<ton_api::tonNode_dataFullCompressed>(create_tl_block_id(id), 0, std::move(compressed),
                                                                    is_proof_link);
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark serialize_block_full block_id=" << id
-                            << " time_sec=" << (td::Time::now() - t_compression_start)
-                            << " compression=" << "compressed"
-                            << " original_size=" << data.size() + proof.size()
-                            << " compressed_size=" << compressed_size;
+  VLOG(full_node, WARNING) << "Broadcast_benchmark serialize_block_full block_id=" << id
+                           << " time_sec=" << (td::Time::now() - t_compression_start) << " compression=" << "compressed"
+                           << " original_size=" << data.size() + proof.size() << " compressed_size=" << compressed_size;
   return res;
 }
 
@@ -323,9 +125,9 @@ static td::Status deserialize_block_full(ton_api::tonNode_dataFull& f, BlockIdEx
   proof = std::move(f.proof_);
   data = std::move(f.block_);
   is_proof_link = f.is_link_;
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_full block_id=" << id
-                            << " time_sec=" << (td::Time::now() - t_decompression_start) << " compression=" << "none"
-                            << " compressed_size=" << proof.size() + data.size();
+  VLOG(full_node, WARNING) << "Broadcast_benchmark deserialize_block_full block_id=" << id
+                           << " time_sec=" << (td::Time::now() - t_decompression_start) << " compression=" << "none"
+                           << " compressed_size=" << proof.size() + data.size();
   return td::Status::OK();
 }
 
@@ -339,13 +141,14 @@ static td::Status deserialize_block_full(ton_api::tonNode_dataFullCompressed& f,
   if (roots.size() != 2) {
     return td::Status::Error("expected 2 roots in boc");
   }
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_full block_id=" << id
-                            << " time_sec=" << (td::Time::now() - t_decompression_start)
-                            << " compression=" << "compressed"
-                            << " compressed_size=" << f.compressed_.size();
+  VLOG(full_node, WARNING) << "Broadcast_benchmark deserialize_block_full block_id=" << id
+                           << " time_sec=" << (td::Time::now() - t_decompression_start)
+                           << " compression=" << "compressed"
+                           << " compressed_size=" << f.compressed_.size();
   TRY_RESULT_ASSIGN(proof, vm::std_boc_serialize(roots[0], 0));
   TRY_RESULT_ASSIGN(data, vm::std_boc_serialize(roots[1], 31));
-  VLOG(FULL_NODE_DEBUG) << "Decompressing block full: " << f.compressed_.size() << " -> " << data.size() + proof.size();
+  VLOG(full_node, DEBUG) << "Decompressing block full: " << f.compressed_.size() << " -> "
+                         << data.size() + proof.size();
   is_proof_link = f.is_link_;
   return td::Status::OK();
 }
@@ -364,14 +167,14 @@ static td::Status deserialize_block_full(ton_api::tonNode_dataFullCompressedV2& 
     return td::Status::Error("expected nonzero level root");
   }
   TRY_RESULT(algorithm_name, vm::boc_get_algorithm_name(f.block_compressed_));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_full block_id=" << id
-                            << " time_sec=" << (td::Time::now() - t_decompression_start)
-                            << " compression=" << "compressedV2_" << algorithm_name
-                            << " compressed_size=" << f.block_compressed_.size() + f.proof_.size();
+  VLOG(full_node, WARNING) << "Broadcast_benchmark deserialize_block_full block_id=" << id
+                           << " time_sec=" << (td::Time::now() - t_decompression_start)
+                           << " compression=" << "compressedV2_" << algorithm_name
+                           << " compressed_size=" << f.block_compressed_.size() + f.proof_.size();
   TRY_RESULT_ASSIGN(data, vm::std_boc_serialize(roots[0], 31));
   proof = std::move(f.proof_);
-  VLOG(FULL_NODE_DEBUG) << "Decompressing block full V2: " << f.block_compressed_.size() + f.proof_.size() << " -> "
-                        << data.size() + proof.size();
+  VLOG(full_node, DEBUG) << "Decompressing block full V2: " << f.block_compressed_.size() + f.proof_.size() << " -> "
+                         << data.size() + proof.size();
   is_proof_link = f.is_link_;
   return td::Status::OK();
 }
@@ -401,10 +204,10 @@ td::Result<td::BufferSlice> serialize_block_candidate_broadcast(BlockIdExt block
     auto res = create_serialize_tl_object<ton_api::tonNode_newBlockCandidateBroadcast>(
         create_tl_block_id(block_id), cc_seqno, validator_set_hash,
         create_tl_object<ton_api::tonNode_blockSignature>(Bits256::zero(), td::BufferSlice()), td::BufferSlice(data));
-    VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark serialize_block_candidate_broadcast block_id=" << block_id
-                              << " called_from=" << called_from
-                              << " time_sec=" << (td::Time::now() - t_compression_start) << " compression=" << "none"
-                              << " original_size=" << data.size() << " compressed_size=" << data.size();
+    VLOG(full_node, WARNING) << "Broadcast_benchmark serialize_block_candidate_broadcast block_id=" << block_id
+                             << " called_from=" << called_from
+                             << " time_sec=" << (td::Time::now() - t_compression_start) << " compression=" << "none"
+                             << " original_size=" << data.size() << " compressed_size=" << data.size();
     return res;
   }
   TRY_RESULT(root, vm::std_boc_deserialize(data));
@@ -412,14 +215,14 @@ td::Result<td::BufferSlice> serialize_block_candidate_broadcast(BlockIdExt block
   TRY_RESULT(data_new, vm::std_boc_serialize(root, 2));
   td::BufferSlice compressed = td::lz4_compress(data_new);
   auto compressed_size = compressed.size();
-  VLOG(FULL_NODE_DEBUG) << "Compressing block candidate broadcast: " << data.size() << " -> " << compressed_size;
+  VLOG(full_node, DEBUG) << "Compressing block candidate broadcast: " << data.size() << " -> " << compressed_size;
   auto res = create_serialize_tl_object<ton_api::tonNode_newBlockCandidateBroadcastCompressed>(
       create_tl_block_id(block_id), cc_seqno, validator_set_hash,
       create_tl_object<ton_api::tonNode_blockSignature>(Bits256::zero(), td::BufferSlice()), 0, std::move(compressed));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark serialize_block_candidate_broadcast block_id=" << block_id
-                            << " called_from=" << called_from << " time_sec=" << (td::Time::now() - t_compression_start)
-                            << " compression=" << "compressed"
-                            << " original_size=" << data.size() << " compressed_size=" << compressed_size;
+  VLOG(full_node, WARNING) << "Broadcast_benchmark serialize_block_candidate_broadcast block_id=" << block_id
+                           << " called_from=" << called_from << " time_sec=" << (td::Time::now() - t_compression_start)
+                           << " compression=" << "compressed"
+                           << " original_size=" << data.size() << " compressed_size=" << compressed_size;
   return res;
 }
 
@@ -432,10 +235,10 @@ static td::Status deserialize_block_candidate_broadcast(ton_api::tonNode_newBloc
   cc_seqno = obj.catchain_seqno_;
   validator_set_hash = obj.validator_set_hash_;
   data = std::move(obj.data_);
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_candidate_broadcast block_id=" << block_id
-                            << " called_from=" << called_from
-                            << " time_sec=" << (td::Time::now() - t_decompression_start) << " compression=" << "none"
-                            << " compressed_size=" << data.size();
+  VLOG(full_node, WARNING) << "Broadcast_benchmark deserialize_block_candidate_broadcast block_id=" << block_id
+                           << " called_from=" << called_from
+                           << " time_sec=" << (td::Time::now() - t_decompression_start) << " compression=" << "none"
+                           << " compressed_size=" << data.size();
   return td::Status::OK();
 }
 
@@ -449,14 +252,14 @@ static td::Status deserialize_block_candidate_broadcast(ton_api::tonNode_newBloc
   validator_set_hash = obj.validator_set_hash_;
   TRY_RESULT(decompressed, td::lz4_decompress(obj.compressed_, max_decompressed_data_size));
   TRY_RESULT(root, vm::std_boc_deserialize(decompressed));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_candidate_broadcast block_id=" << block_id
-                            << " called_from=" << called_from
-                            << " time_sec=" << (td::Time::now() - t_decompression_start)
-                            << " compression=" << "compressed"
-                            << " compressed_size=" << obj.compressed_.size();
+  VLOG(full_node, WARNING) << "Broadcast_benchmark deserialize_block_candidate_broadcast block_id=" << block_id
+                           << " called_from=" << called_from
+                           << " time_sec=" << (td::Time::now() - t_decompression_start)
+                           << " compression=" << "compressed"
+                           << " compressed_size=" << obj.compressed_.size();
   TRY_RESULT_ASSIGN(data, vm::std_boc_serialize(root, 31));
-  VLOG(FULL_NODE_DEBUG) << "Decompressing block candidate broadcast: " << obj.compressed_.size() << " -> "
-                        << data.size();
+  VLOG(full_node, DEBUG) << "Decompressing block candidate broadcast: " << obj.compressed_.size() << " -> "
+                         << data.size();
   return td::Status::OK();
 }
 
@@ -476,15 +279,15 @@ static td::Status deserialize_block_candidate_broadcast(ton_api::tonNode_newBloc
     return td::Status::Error("expected nonzero level root");
   }
   TRY_RESULT(algorithm_name, vm::boc_get_algorithm_name(obj.compressed_));
-  VLOG(FULL_NODE_BENCHMARK) << "Broadcast_benchmark deserialize_block_candidate_broadcast block_id=" << block_id
-                            << " called_from=" << called_from
-                            << " time_sec=" << (td::Time::now() - t_decompression_start)
-                            << " compression=" << "compressedV2_" << algorithm_name
-                            << " compressed_size=" << obj.compressed_.size();
+  VLOG(full_node, WARNING) << "Broadcast_benchmark deserialize_block_candidate_broadcast block_id=" << block_id
+                           << " called_from=" << called_from
+                           << " time_sec=" << (td::Time::now() - t_decompression_start)
+                           << " compression=" << "compressedV2_" << algorithm_name
+                           << " compressed_size=" << obj.compressed_.size();
   auto root = std::move(roots[0]);
   TRY_RESULT_ASSIGN(data, vm::std_boc_serialize(root, 31));
-  VLOG(FULL_NODE_DEBUG) << "Decompressing block candidate broadcast V2: " << obj.compressed_.size() << " -> "
-                        << data.size();
+  VLOG(full_node, DEBUG) << "Decompressing block candidate broadcast V2: " << obj.compressed_.size() << " -> "
+                         << data.size();
   return td::Status::OK();
 }
 

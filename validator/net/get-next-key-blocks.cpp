@@ -137,7 +137,7 @@ void GetNextKeyBlocks::got_node_to_download(adnl::AdnlNodeIdShort node) {
   auto query = create_serialize_tl_object<ton_api::tonNode_getNextKeyBlockIds>(create_tl_block_id(block_id_), limit_);
   if (client_.empty()) {
     td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
-                            "get_prepare", std::move(P), td::Timestamp::in(1.0), std::move(query));
+                            "get_prepare", std::move(P), td::Timestamp::in(1.0), std::move(query), adnl::Adnl::huge_packet_max_size());
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_prepare",
                             create_serialize_tl_object_suffix<ton_api::tonNode_query>(std::move(query)),

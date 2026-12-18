@@ -354,19 +354,6 @@ void finish_custom_overlay_sync_next_blocks(std::shared_ptr<CustomOverlaySyncNex
 
 }  // namespace
 
-bool FullNodeCustomOverlay::mark_block_broadcast_received(BlockIdExt block_id, bool final) {
-  constexpr td::uint32 received_non_final_broadcast = 1;
-  constexpr td::uint32 received_final_broadcast = 2;
-  auto received_flag = final ? received_final_broadcast : received_non_final_broadcast;
-  auto *received_flags = received_block_broadcasts_.get_if_exists(block_id);
-  if (received_flags && (*received_flags & received_flag)) {
-    record_custom_overlay_duplicate_block_broadcast_dropped();
-    return false;
-  }
-  received_block_broadcasts_.put(block_id, (received_flags ? *received_flags : 0) | received_flag);
-  return true;
-}
-
 bool FullNodeCustomOverlay::mark_block_candidate_received(BlockIdExt block_id) {
   if (received_block_candidates_.contains(block_id)) {
     record_custom_overlay_duplicate_block_candidate_dropped();
@@ -376,167 +363,19 @@ bool FullNodeCustomOverlay::mark_block_candidate_received(BlockIdExt block_id) {
   return true;
 }
 
-void FullNodeCustomOverlay::process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcast &query) {
-  process_block_broadcast(src, query);
-}
-
-void FullNodeCustomOverlay::process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressed &query) {
-  process_block_broadcast(src, query);
-}
-
-void FullNodeCustomOverlay::process_broadcast(PublicKeyHash src, ton_api::tonNode_blockBroadcastCompressedV2 &query) {
-  auto received_at = block_propagation_trace_now();
-  auto trace = make_block_propagation_trace(name_, src.bits256_value().to_hex(), received_at);
+void FullNodeCustomOverlay::process_broadcast(PublicKeyHash src, ton_api::tonNode_blockFinalityBroadcast &query) {
   if (!block_senders_.count(adnl::AdnlNodeIdShort(src))) {
-    VLOG(FULL_NODE_DEBUG) << "Dropping block broadcast in private overlay \"" << name_ << "\" from unauthorized sender "
-                          << src;
-    if (trace.enabled) {
-      log_block_propagation_stage(create_block_id(query.id_), trace, "custom.recv", "custom", false, false, "drop",
-                                  "unauthorized_sender", received_at);
-    }
+    VLOG(full_node, DEBUG) << "Dropping block finality broadcast in private overlay \"" << name_
+                           << "\" from unauthorized sender " << src;
     return;
   }
   auto block_id = create_block_id(query.id_);
+  BlockFinalityBroadcast finality{block_id, block::BlockSignatureSet::fetch(query.signature_set_)};
 
-  auto R_requires_state = need_state_for_decompression(query);
-  if (R_requires_state.is_error()) {
-    LOG(DEBUG) << "Failed to check if state is required for broadcast: " << R_requires_state.move_as_error();
-    if (trace.enabled) {
-      log_block_propagation_stage(block_id, trace, "custom.recv", "custom", false, false, "error",
-                                  "need_state_check_failed", received_at);
-    }
-    return;
-  }
-
-  if (R_requires_state.move_as_ok()) {
-    if (block_broadcast_signature_set_visible(query) &&
-        !mark_block_broadcast_received(block_id, block_broadcast_has_final_signature_set(query))) {
-      log_block_propagation_stage(block_id, trace, "custom.recv", "custom", false, false, "drop", "duplicate_broadcast",
-                                  received_at);
-      return;
-    }
-    auto block_wo_data = get_block_broadcast_without_data(query);
-    block_wo_data.trace = trace;
-    log_block_propagation_stage(block_wo_data, "custom.recv", "custom", "ok", {}, received_at);
-    auto P = td::PromiseCreator::lambda([SelfId = actor_id(this), src,
-                                         query = std::move(query), trace = std::move(trace)](td::Result<td::Unit> R) mutable {
-      if (R.is_error()) {
-        LOG(DEBUG) << "Dropped V2 broadcast because of signatures validation error: " << R.move_as_error();
-        log_block_propagation_stage(create_block_id(query.id_), trace, "custom.deserialize", "custom", false, false,
-                                    "drop", "signatures_validation_error", trace.custom_received_at);
-        return;
-      }
-
-      td::actor::send_closure(SelfId, &FullNodeCustomOverlay::obtain_state_for_decompression, src, std::move(query),
-                              std::move(trace));
-    });
-    td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::validate_block_broadcast_signatures,
-                            std::move(block_wo_data), std::move(P));
-    return;
-  }
-
-  process_block_broadcast(src, query, received_at);
-}
-
-void FullNodeCustomOverlay::process_block_broadcast(PublicKeyHash src, ton_api::tonNode_Broadcast &query,
-                                                    double received_at) {
-  if (received_at <= 0.0) {
-    received_at = block_propagation_trace_now();
-  }
-  auto trace = make_block_propagation_trace(name_, src.bits256_value().to_hex(), received_at);
-  auto R_id = get_block_broadcast_id(query);
-  if (!block_senders_.count(adnl::AdnlNodeIdShort(src))) {
-    VLOG(FULL_NODE_DEBUG) << "Dropping block broadcast in private overlay \"" << name_ << "\" from unauthorized sender "
-                          << src;
-    if (R_id.is_ok()) {
-      log_block_propagation_stage(R_id.ok(), trace, "custom.recv", "custom", false, false, "drop",
-                                  "unauthorized_sender", received_at);
-    }
-    return;
-  }
-  if (R_id.is_ok()) {
-    if (block_broadcast_signature_set_visible(query) &&
-        !mark_block_broadcast_received(R_id.ok(), block_broadcast_has_final_signature_set(query))) {
-      log_block_propagation_stage(R_id.ok(), trace, "custom.recv", "custom", false, false, "drop",
-                                  "duplicate_broadcast", received_at);
-      return;
-    }
-    log_block_propagation_stage(R_id.ok(), trace, "custom.recv", "custom", false, false, "ok", {}, received_at);
-  }
-  auto deserialize_started_at = block_propagation_trace_now();
-  auto B = deserialize_block_broadcast(query, overlay::Overlays::max_fec_broadcast_size(), k_called_from_custom);
-  if (B.is_error()) {
-    auto error = B.move_as_error();
-    if (R_id.is_ok()) {
-      log_block_propagation_stage(R_id.ok(), trace, "custom.deserialize", "custom", false, false, "error",
-                                  error.to_string(), deserialize_started_at);
-    }
-    LOG(DEBUG) << "dropped broadcast: " << error;
-    return;
-  }
-  auto broadcast = B.move_as_ok();
-  trace.custom_deserialized_at = block_propagation_trace_now();
-  broadcast.trace = trace;
-  log_block_propagation_stage(broadcast, "custom.deserialize", "custom", "ok", {}, deserialize_started_at);
-  VLOG(FULL_NODE_DEBUG) << "Received block broadcast " << (broadcast.sig_set->is_final() ? "" : "(approve signatures) ")
-                        << "in custom overlay \"" << name_ << "\" from " << src << ": " << broadcast.block_id.to_str();
-  td::actor::send_closure(full_node_, &FullNode::process_block_broadcast, std::move(broadcast), false, true,
-                          !block_senders_.contains(local_id_));
-}
-
-void FullNodeCustomOverlay::obtain_state_for_decompression(PublicKeyHash src,
-                                                           ton_api::tonNode_blockBroadcastCompressedV2 query,
-                                                           BlockPropagationTrace trace) {
-  auto id = create_block_id(query.id_);
-  auto R_prev = extract_prev_blocks_from_proof(query.proof_.as_slice(), id);
-  if (R_prev.is_error()) {
-    auto error = R_prev.move_as_error();
-    log_block_propagation_stage(id, trace, "custom.deserialize", "custom", false, false, "error", error.to_string(),
-                                trace.custom_received_at);
-    LOG(DEBUG) << "Failed to extract prev blocks for V2 broadcast: " << error;
-    return;
-  }
-  auto prev_blocks = R_prev.move_as_ok();
-  auto P_state = td::PromiseCreator::lambda(
-      [SelfId = actor_id(this), src, query = std::move(query), trace = std::move(trace)](
-          td::Result<td::Ref<ShardState>> R_state) mutable {
-        if (R_state.is_error()) {
-          auto error = R_state.move_as_error();
-          log_block_propagation_stage(create_block_id(query.id_), trace, "custom.deserialize", "custom", false, false,
-                                      "error", error.to_string(), trace.custom_received_at);
-          LOG(DEBUG) << "Failed to get state for V2 broadcast: " << error;
-          return;
-        }
-        td::actor::send_closure(SelfId, &FullNodeCustomOverlay::process_block_broadcast_with_state, src,
-                                std::move(query), R_state.move_as_ok(), std::move(trace));
-      });
-  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::wait_state_by_prev_blocks, id,
-                          std::move(prev_blocks), std::move(P_state));
-}
-
-void FullNodeCustomOverlay::process_block_broadcast_with_state(PublicKeyHash src,
-                                                               ton_api::tonNode_blockBroadcastCompressedV2 query,
-                                                               td::Ref<ShardState> state,
-                                                               BlockPropagationTrace trace) {
-  td::Ref<vm::Cell> state_root = state->root_cell();
-  auto deserialize_started_at = block_propagation_trace_now();
-  auto B =
-      deserialize_block_broadcast(query, overlay::Overlays::max_fec_broadcast_size(), k_called_from_custom, state_root);
-  if (B.is_error()) {
-    auto error = B.move_as_error();
-    log_block_propagation_stage(create_block_id(query.id_), trace, "custom.deserialize", "custom", false, false,
-                                "error", error.to_string(), deserialize_started_at);
-    LOG(DEBUG) << "Failed to deserialize block broadcast: " << error;
-    return;
-  }
-  auto broadcast = B.move_as_ok();
-  trace.custom_deserialized_at = block_propagation_trace_now();
-  broadcast.trace = trace;
-  log_block_propagation_stage(broadcast, "custom.deserialize", "custom", "ok", {}, deserialize_started_at);
-  VLOG(FULL_NODE_DEBUG) << "Received block broadcast in custom overlay \"" << name_ << "\" from " << src << ": "
-                        << broadcast.block_id.to_str();
-  td::actor::send_closure(full_node_, &FullNode::process_block_broadcast, std::move(broadcast), true, true,
-                          !block_senders_.contains(local_id_));
+  VLOG(full_node, DEBUG) << "Received blockFinalityBroadcast in custom overlay \"" << name_ << "\" from " << src << ": "
+                         << block_id;
+  td::actor::send_closure(full_node_, &FullNode::process_block_finality_broadcast, std::move(finality),
+                          BroadcastSource::custom_overlay, !block_senders_.contains(local_id_));
 }
 
 void FullNodeCustomOverlay::process_broadcast(PublicKeyHash src, ton_api::tonNode_externalMessageBroadcast &query) {
@@ -607,21 +446,7 @@ void FullNodeCustomOverlay::process_block_candidate_broadcast(PublicKeyHash src,
   VLOG(FULL_NODE_DEBUG) << "Received newBlockCandidate in custom overlay \"" << name_ << "\" from " << src << ": "
                         << block_id;
   td::actor::send_closure(full_node_, &FullNode::process_block_candidate_broadcast, block_id, cc_seqno,
-                          validator_set_hash, std::move(data), !block_senders_.contains(local_id_));
-}
-
-void FullNodeCustomOverlay::process_broadcast(PublicKeyHash src, ton_api::tonNode_newShardBlockBroadcast &query) {
-  if (!block_senders_.count(adnl::AdnlNodeIdShort(src))) {
-    VLOG(FULL_NODE_DEBUG) << "Dropping shard block description broadcast in private overlay \"" << name_
-                          << "\" from unauthorized sender " << src;
-    return;
-  }
-  BlockIdExt block_id = create_block_id(query.block_->block_);
-  VLOG(FULL_NODE_DEBUG) << "Received newShardBlockBroadcast in custom overlay \"" << name_ << "\" from " << src << ": "
-                        << block_id;
-  custom_overlay_shard_descriptions_received_total.fetch_add(1, std::memory_order_relaxed);
-  td::actor::send_closure(full_node_, &FullNode::process_shard_block_info_broadcast, block_id, query.block_->cc_seqno_,
-                          std::move(query.block_->data_), !block_senders_.contains(local_id_));
+                          validator_set_hash, std::move(data), BroadcastSource::custom_overlay, !block_senders_.contains(local_id_));
 }
 
 void FullNodeCustomOverlay::receive_broadcast(PublicKeyHash src, td::BufferSlice broadcast) {
@@ -872,18 +697,16 @@ void FullNodeCustomOverlay::send_external_message(td::BufferSlice data) {
                           local_id_.pubkey_hash(), 0, std::move(B));
 }
 
-void FullNodeCustomOverlay::send_broadcast(BlockBroadcast broadcast) {
+void FullNodeCustomOverlay::send_block_finality_broadcast(BlockFinalityBroadcast finality) {
   if (!inited_) {
     return;
   }
-  VLOG(FULL_NODE_DEBUG) << "Sending block broadcast to custom overlay \"" << name_ << "\": " << broadcast.block_id;
-  auto B = serialize_block_broadcast(broadcast, k_called_from_custom);
-  if (B.is_error()) {
-    VLOG(FULL_NODE_WARNING) << "failed to serialize block broadcast: " << B.move_as_error();
-    return;
-  }
+  VLOG(full_node, DEBUG) << "Sending blockFinalityBroadcast to custom overlay \"" << name_
+                         << "\": " << finality.block_id;
+  auto B = create_serialize_tl_object<ton_api::tonNode_blockFinalityBroadcast>(create_tl_block_id(finality.block_id),
+                                                                               finality.sig_set->tl());
   td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_fec_ex, local_id_, overlay_id_,
-                          local_id_.pubkey_hash(), overlay::Overlays::BroadcastFlagAnySender(), B.move_as_ok());
+                          local_id_.pubkey_hash(), overlay::Overlays::BroadcastFlagAnySender(), std::move(B));
 }
 
 void FullNodeCustomOverlay::send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno,
@@ -900,19 +723,6 @@ void FullNodeCustomOverlay::send_block_candidate(BlockIdExt block_id, CatchainSe
   VLOG(FULL_NODE_DEBUG) << "Sending newBlockCandidate in custom overlay \"" << name_ << "\": " << block_id;
   td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_fec_ex, local_id_, overlay_id_,
                           local_id_.pubkey_hash(), overlay::Overlays::BroadcastFlagAnySender(), B.move_as_ok());
-}
-
-void FullNodeCustomOverlay::send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data) {
-  VLOG(FULL_NODE_DEBUG) << "Sending newShardBlockBroadcast in custom overlay \"" << name_ << "\": " << block_id;
-  auto B = create_serialize_tl_object<ton_api::tonNode_newShardBlockBroadcast>(
-      create_tl_object<ton_api::tonNode_newShardBlock>(create_tl_block_id(block_id), cc_seqno, std::move(data)));
-  if (B.size() <= overlay::Overlays::max_simple_broadcast_size()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_ex, local_id_, overlay_id_,
-                            local_id_.pubkey_hash(), 0, std::move(B));
-  } else {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_broadcast_fec_ex, local_id_, overlay_id_,
-                            local_id_.pubkey_hash(), overlay::Overlays::BroadcastFlagAnySender(), std::move(B));
-  }
 }
 
 void FullNodeCustomOverlay::record_download_peer_result(adnl::AdnlNodeIdShort peer, bool success,
@@ -956,10 +766,7 @@ std::vector<adnl::AdnlNodeIdShort> FullNodeCustomOverlay::custom_download_peers(
       peers.push_back(peer);
     }
   };
-  for (auto peer : block_senders_) {
-    add_peer(peer);
-  }
-  for (auto peer : nodes_) {
+  for (auto peer : accept_queries_) {
     add_peer(peer);
   }
   auto now = block_propagation_trace_now();
@@ -993,7 +800,7 @@ void FullNodeCustomOverlay::download_block_from_custom_peers(BlockIdExt id, td::
                                                              double started_at,
                                                              td::Promise<ReceivedBlock> promise,
                                                              BlockIdExt request_after) {
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   auto target = custom_overlay_sync_log_target(id);
   auto local = custom_overlay_sync_adnl_to_string(local_id_);
   if (peers.empty()) {
@@ -1081,7 +888,7 @@ void FullNodeCustomOverlay::download_next_block_from_custom_peers(BlockIdExt pre
                                                                   std::vector<adnl::AdnlNodeIdShort> peers,
                                                                   double started_at,
                                                                   td::Promise<ReceivedBlock> promise) {
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   auto target = custom_overlay_sync_log_target(prev_id);
   auto local = custom_overlay_sync_adnl_to_string(local_id_);
   if (peers.empty()) {
@@ -1169,7 +976,7 @@ void FullNodeCustomOverlay::download_next_blocks_from_custom_peers(BlockHandle h
                                                                    std::vector<adnl::AdnlNodeIdShort> peers,
                                                                    double started_at,
                                                                    td::Promise<BlockHandle> promise) {
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   auto target = custom_overlay_sync_log_target(handle->id());
   auto local = custom_overlay_sync_adnl_to_string(local_id_);
   if (peers.empty()) {
@@ -1261,7 +1068,7 @@ void FullNodeCustomOverlay::download_next_blocks_from_custom_peers(BlockHandle h
 void FullNodeCustomOverlay::download_block(BlockIdExt id, td::uint32 priority, td::Timestamp timeout,
                                            td::Promise<ReceivedBlock> promise) {
   auto started_at = block_propagation_trace_now();
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   auto target = custom_overlay_sync_log_target(id);
   auto local = custom_overlay_sync_adnl_to_string(local_id_);
   record_custom_overlay_sync_download(CustomOverlaySyncKind::Block, sender, CustomOverlaySyncResult::Attempt);
@@ -1292,7 +1099,7 @@ void FullNodeCustomOverlay::download_block(BlockIdExt id, td::uint32 priority, t
 void FullNodeCustomOverlay::download_block_after(BlockIdExt id, BlockIdExt prev_id, td::uint32 priority,
                                                  td::Timestamp timeout, td::Promise<ReceivedBlock> promise) {
   auto started_at = block_propagation_trace_now();
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   record_custom_overlay_sync_download(CustomOverlaySyncKind::Block, sender, CustomOverlaySyncResult::Attempt);
   if (!inited_ || !custom_overlay_serves_shard(sender_shards_, id.shard_full())) {
     promise.set_error(td::Status::Error(ErrorCode::notready, "custom overlay is not ready for shard"));
@@ -1305,7 +1112,7 @@ void FullNodeCustomOverlay::download_block_after(BlockIdExt id, BlockIdExt prev_
 void FullNodeCustomOverlay::download_next_block(BlockIdExt prev_id, td::uint32 priority, td::Timestamp timeout,
                                                 td::Promise<ReceivedBlock> promise) {
   auto started_at = block_propagation_trace_now();
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   auto target = custom_overlay_sync_log_target(prev_id);
   auto local = custom_overlay_sync_adnl_to_string(local_id_);
   record_custom_overlay_sync_download(CustomOverlaySyncKind::NextBlock, sender, CustomOverlaySyncResult::Attempt);
@@ -1337,7 +1144,7 @@ void FullNodeCustomOverlay::download_next_block(BlockIdExt prev_id, td::uint32 p
 void FullNodeCustomOverlay::download_next_blocks(BlockHandle handle, td::uint32 priority, td::Timestamp timeout,
                                                  td::Promise<BlockHandle> promise) {
   auto started_at = block_propagation_trace_now();
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   auto target = custom_overlay_sync_log_target(handle->id());
   auto local = custom_overlay_sync_adnl_to_string(local_id_);
   record_custom_overlay_sync_download(CustomOverlaySyncKind::NextBlock, sender, CustomOverlaySyncResult::Attempt);
@@ -1396,7 +1203,7 @@ void FullNodeCustomOverlay::download_proof_from_custom_peers(BlockIdExt block_id
                                                              td::uint32 priority, td::Timestamp timeout,
                                                              td::Promise<td::BufferSlice> promise) {
   auto started_at = block_propagation_trace_now();
-  auto sender = custom_overlay_sync_sender(use_quic_);
+  auto sender = CustomOverlaySyncSender::Quic;
   record_custom_overlay_sync_download(CustomOverlaySyncKind::Proof, sender, CustomOverlaySyncResult::Attempt);
   if (!inited_) {
     record_custom_overlay_sync_download(CustomOverlaySyncKind::Proof, sender, CustomOverlaySyncResult::NotReady);
@@ -1513,7 +1320,7 @@ void FullNodeCustomOverlay::download_archive(BlockSeqno masterchain_seqno, Shard
       td::actor::ActorId<adnl::AdnlExtClient>{}, std::move(promise), std::move(peers),
       true /* use_sender_for_prepare_query */, true /* use_sender_for_slice_query */,
       false /* resolve_peers_before_download */, true /* record_archive_sync_metrics */,
-      custom_overlay_sync_sender(use_quic_), std::move(feedback))
+      CustomOverlaySyncSender::Quic, std::move(feedback))
       .release();
 }
 
@@ -1546,7 +1353,6 @@ void FullNodeCustomOverlay::try_init() {
 }
 
 void FullNodeCustomOverlay::init() {
-  td::actor::send_closure(adnl_sender_, &adnl::AdnlSenderEx::add_id, local_id_);
 
   LOG(FULL_NODE_WARNING) << "Creating custom overlay \"" << name_ << "\" for adnl id " << local_id_ << " : "
                          << nodes_.size() << " nodes, " << msg_senders_.size() << " msg senders, "
@@ -1584,16 +1390,6 @@ void FullNodeCustomOverlay::init() {
   overlay_options.name_ = "custom." + name_;
   overlay_options.broadcast_speed_multiplier_ = opts_.private_broadcast_speed_multiplier_;
   overlay_options.send_twostep_broadcast_ = true;
-  overlay_options.twostep_broadcast_sender_ = adnl_sender_;
-
-  // Allow receiving messages from both quic and rldp2
-  // This is a temporary solution for transitioning from rldp2 to quic before completely removing rldp2
-  auto other_sender = (use_quic_ ? td::actor::ActorId<adnl::AdnlSenderEx>{rldp2_} : quic_);
-  td::actor::send_closure(other_sender, &adnl::AdnlSenderEx::add_id, local_id_);
-  td::uint64 mtu = rules.max_broadcast_size() + 1024;
-  std::vector<adnl::AdnlNodeIdShort> peers;
-  peers_mtu_guard_ = adnl::PeersMtuGuard{other_sender, local_id_, nodes_, mtu, true};
-
   td::actor::send_closure(
       overlays_, &overlay::Overlays::create_private_overlay_ex, local_id_, overlay_id_full_.clone(), nodes_,
       std::make_unique<Callback>(actor_id(this)), rules,

@@ -39,6 +39,11 @@
 #include "custom-overlay-metrics.h"
 #include "full-node.h"
 #include "full-node.hpp"
+#include <cstdio>
+#include <memory>
+#include "auto/tl/ton_api_json.h"
+#include "tl/tl_json.h"
+DEFINE_LOG_CATEGORY(full_node, VERBOSITY_NAME(INFO))
 
 namespace ton {
 
@@ -48,7 +53,7 @@ namespace fullnode {
 
 namespace {
 
-constexpr td::uint64 k_plumtree_stats_file_limit = 64 << 20;
+constexpr td::uint64 k_plumtree_stats_file_limit = 128 << 20;
 
 template <class T>
 bool write_jsonl(std::ofstream &file, const T &value, const char *name) {
@@ -57,7 +62,7 @@ bool write_jsonl(std::ofstream &file, const T &value, const char *name) {
   file << s << "\n";
   file.flush();
   if (file.fail()) {
-    VLOG(FULL_NODE_WARNING) << "Failed to write " << name << " to file";
+    VLOG(full_node, WARNING) << "Failed to write " << name << " to file";
     return false;
   }
   return true;
@@ -263,7 +268,7 @@ void FullNodeImpl::add_permanent_key(PublicKeyHash key, td::Promise<td::Unit> pr
       }
     }
   }
-  update_fast_sync_and_public_overlays();
+  update_protected_and_public_overlays();
   promise.set_value(td::Unit());
 }
 
@@ -287,13 +292,13 @@ void FullNodeImpl::del_permanent_key(PublicKeyHash key, td::Promise<td::Unit> pr
       }
     }
   }
-  update_fast_sync_and_public_overlays();
+  update_protected_and_public_overlays();
   promise.set_value(td::Unit());
 }
 
 void FullNodeImpl::add_collator_adnl_id(adnl::AdnlNodeIdShort id) {
   if (++local_collator_nodes_[id] == 1) {
-    update_fast_sync_and_public_overlays();
+    update_protected_and_public_overlays();
   }
 }
 
@@ -303,12 +308,12 @@ void FullNodeImpl::del_collator_adnl_id(adnl::AdnlNodeIdShort id) {
     return;
   }
   local_collator_nodes_.erase(it);
-  update_fast_sync_and_public_overlays();
+  update_protected_and_public_overlays();
 }
 
 void FullNodeImpl::initial_config_loaded() {
   initial_config_loaded_ = true;
-  update_fast_sync_and_public_overlays();
+  update_protected_and_public_overlays();
 }
 
 void FullNodeImpl::sign_shard_overlay_certificate(ShardIdFull shard_id, PublicKeyHash signed_key, td::uint32 expiry_at,
@@ -359,7 +364,7 @@ void FullNodeImpl::import_shard_overlay_certificate(ShardIdFull shard_id, Public
 
 void FullNodeImpl::update_adnl_id(adnl::AdnlNodeIdShort adnl_id, td::Promise<td::Unit> promise) {
   adnl_id_ = adnl_id;
-  update_fast_sync_and_public_overlays();
+  update_protected_and_public_overlays();
 
   td::MultiPromise mp;
   auto ig = mp.init_guard();
@@ -388,6 +393,7 @@ void FullNodeImpl::set_config(FullNodeConfig config) {
       td::actor::send_closure(actor.second, &FullNodeCustomOverlay::set_config, config);
     }
   }
+  protected_overlays_.set_config(std::move(config));
 }
 
 void FullNodeImpl::add_custom_overlay(CustomOverlayParams params, td::Promise<td::Unit> promise) {
@@ -400,7 +406,7 @@ void FullNodeImpl::add_custom_overlay(CustomOverlayParams params, td::Promise<td
     promise.set_error(td::Status::Error(PSTRING() << "duplicate custom overlay name \"" << name << "\""));
     return;
   }
-  VLOG(FULL_NODE_WARNING) << "Adding custom overlay \"" << name << "\", " << params.nodes_.size() << " nodes";
+  VLOG(full_node, WARNING) << "Adding custom overlay \"" << name << "\", " << params.nodes_.size() << " nodes";
   auto &p = custom_overlays_[name];
   p.params_ = std::move(params);
   update_custom_overlay(p);
@@ -457,7 +463,7 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
     }
   }
   for (const auto &[wc, winfo] : state->get_workchain_list()) {
-    if (workchains.find(wc) == workchains.end() && winfo->active && winfo->enabled_since <= state->get_unix_time()) {
+    if (!workchains.contains(wc) && winfo->active && winfo->enabled_since <= state->get_unix_time()) {
       all_shards.insert(ShardIdFull(wc));
     }
   }
@@ -480,11 +486,10 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
     }
   }
   for (ShardIdFull shard : all_shards) {
-    bool active = new_active.find(shard) != new_active.end();
+    bool active = new_active.contains(shard);
     bool overlay_exists = !shards_[shard].actor.empty();
     if (active || overlay_exists || !public_overlays_enabled_) {
-      bool enable_plumtree_broadcast = state->get_new_consensus_config(shard.workchain).enable_plumtree_broadcast();
-      update_shard_actor(shard, active, enable_plumtree_broadcast);
+      update_shard_actor(shard, active, true);
     }
   }
 
@@ -499,8 +504,9 @@ void FullNodeImpl::on_new_masterchain_block(td::Ref<MasterchainState> state, std
   for (ShardIdFull shard : shards_to_monitor) {
     last_monitoring_shards_.insert(cut_shard(shard));
   }
-  update_fast_sync_and_public_overlays();
+  update_protected_and_public_overlays();
   update_validator_telemetry_collector();
+  update_plumtree_stats_collector();
 }
 
 void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enable_plumtree_broadcast) {
@@ -519,7 +525,7 @@ void FullNodeImpl::update_shard_actor(ShardIdFull shard, bool active, bool enabl
                               [](td::Result<>) {});
     }
     info.actor = FullNodeShard::create(shard, info.local_id, adnl_id_, zero_state_file_hash_, opts_, limiter_, keyring_,
-                                       adnl_, rldp2_, quic_, overlays_, validator_manager_, client_, actor_id(this),
+                                       adnl_, quic_, overlays_, validator_manager_, client_, actor_id(this),
                                        active, enable_plumtree_broadcast);
     std::vector<adnl::AdnlNodeIdShort> sync_hints;
     for (const auto &[_, custom_overlay] : custom_overlays_) {
@@ -568,13 +574,13 @@ void FullNodeImpl::set_public_overlays_enabled(bool enabled) {
   }
 }
 
-void FullNodeImpl::update_public_overlay_mode(double fast_sync_authority_until) {
+void FullNodeImpl::update_public_overlay_mode(double protected_overlay_authority_until) {
   if (!client_.empty()) {
     return;
   }
   enable_public_overlays_at_ = td::Timestamp::never();
   bool is_validator_or_collator = !local_keys_.empty() || !local_collator_nodes_.empty();
-  if (!is_validator_or_collator) {
+  if (opts_.public_rebroadcast_enabled_ || !is_validator_or_collator) {
     set_public_overlays_enabled(true);
     return;
   }
@@ -592,9 +598,9 @@ void FullNodeImpl::update_public_overlay_mode(double fast_sync_authority_until) 
     warmup_period = public_overlay_warmup_period(static_cast<double>(elections_end_before.move_as_ok()));
   }
 
-  double enable_public_overlays_at = fast_sync_authority_until - warmup_period;
+  double enable_public_overlays_at = protected_overlay_authority_until - warmup_period;
   if (enable_public_overlays_at > td::Clocks::system()) {
-    set_public_overlays_enabled(false);
+    set_public_overlays_enabled(true);
     enable_public_overlays_at_ = td::Timestamp::at_unix(enable_public_overlays_at);
     alarm_timestamp().relax(enable_public_overlays_at_);
   } else {
@@ -602,7 +608,7 @@ void FullNodeImpl::update_public_overlay_mode(double fast_sync_authority_until) 
   }
 }
 
-void FullNodeImpl::update_fast_sync_and_public_overlays() {
+void FullNodeImpl::update_protected_and_public_overlays() {
   if (!initial_config_loaded_) {
     return;
   }
@@ -614,9 +620,10 @@ void FullNodeImpl::update_fast_sync_and_public_overlays() {
       my_adnl_ids.insert(adnl_id);
       local_collator_adnl_ids.insert(adnl_id);
     }
-    fast_sync_overlays_.update_overlays(last_masterchain_state_, std::move(my_adnl_ids), last_monitoring_shards_,
-                                        zero_state_file_hash_, opts_.fast_sync_broadcast_speed_multiplier_, keyring_,
-                                        adnl_, rldp2_, quic_, overlays_, validator_manager_, actor_id(this));
+    authority_until = protected_overlays_.update_overlays(
+        last_masterchain_state_, local_keys_, std::move(my_adnl_ids), local_collator_adnl_ids, last_monitoring_shards_,
+        zero_state_file_hash_, opts_.protected_broadcast_speed_multiplier_, keyring_, adnl_, overlays_,
+        validator_manager_, actor_id(this));
   }
   update_public_overlay_mode(authority_until);
 }
@@ -671,6 +678,12 @@ void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice dat
     }
   }
 
+  if (!opts_.config_.ext_messages_broadcast_disabled_) {
+    auto protected_overlay = protected_overlays_.choose_overlay(dst.as_leaf_shard()).first;
+    if (!protected_overlay.empty()) {
+      td::actor::send_closure(protected_overlay, &FullNodeProtectedOverlay::send_external_message, data.clone());
+    }
+  }
   if (!skip_public) {
     auto shard = get_shard(dst);
     if (shard.empty()) {
@@ -681,76 +694,63 @@ void FullNodeImpl::send_ext_message(AccountIdPrefixFull dst, td::BufferSlice dat
   }
 }
 
-void FullNodeImpl::send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data) {
-  send_shard_block_info_to_custom_overlays(block_id, cc_seqno, data);
-  auto shard = get_shard(ShardIdFull{masterchainId});
-  if (shard.empty()) {
-    VLOG(FULL_NODE_WARNING) << "dropping OUT shard block info message to unknown shard";
+void FullNodeImpl::relay_external_message_to_protected_overlay(ShardIdFull shard, td::BufferSlice data) {
+  if (!opts_.public_rebroadcast_enabled_ || opts_.config_.ext_messages_broadcast_disabled_) {
     return;
   }
-  auto fast_sync_overlay = fast_sync_overlays_.choose_overlay(ShardIdFull(masterchainId)).first;
-  if (!fast_sync_overlay.empty()) {
-    td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_shard_block_info, block_id, cc_seqno,
-                            std::move(data));
+  auto protected_overlay = protected_overlays_.choose_overlay(shard).first;
+  if (protected_overlay.empty()) {
+    rebroadcaster_metrics_.external_messages.at(ExternalRelayResult::no_protected_route).inc();
+    VLOG(full_node, WARNING) << "dropping relayed external message: no protected overlay for " << shard;
+    return;
   }
+  td::actor::send_closure(protected_overlay, &FullNodeProtectedOverlay::send_external_message, std::move(data));
+  rebroadcaster_metrics_.external_messages.at(ExternalRelayResult::relayed).inc();
 }
 
 void FullNodeImpl::send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                                         td::BufferSlice data, int mode) {
+  if (!client_.empty()) {
+    VLOG(full_node, WARNING) << "dropping OUT block candidate broadcast: full-node is in slave mode";
+    return;
+  }
   if (mode & broadcast_mode_custom) {
     send_block_candidate_broadcast_to_custom_overlays(block_id, cc_seqno, validator_set_hash, data);
   }
-  if (mode & broadcast_mode_fast_sync) {
-    auto fast_sync_overlay = fast_sync_overlays_.choose_overlay(block_id.shard_full()).first;
-    if (!fast_sync_overlay.empty()) {
-      td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_block_candidate, block_id, cc_seqno,
+  if (mode & broadcast_mode_protected) {
+    auto protected_overlay = protected_overlays_.choose_overlay(block_id.shard_full(), true).first;
+    if (!protected_overlay.empty()) {
+      td::actor::send_closure(protected_overlay, &FullNodeProtectedOverlay::send_block_candidate, block_id, cc_seqno,
                               validator_set_hash, data.clone());
     }
   }
   if (mode & broadcast_mode_public) {
-    auto shard = get_shard(ShardIdFull{masterchainId, shardIdAll});
+    auto shard = get_shard(block_id.shard_full());
     if (shard.empty()) {
-      VLOG(FULL_NODE_WARNING) << "dropping OUT shard block info message to unknown shard";
-      return;
+      VLOG_IF(full_node, WARNING, public_overlays_enabled_)
+          << "dropping OUT Plumtree block candidate message to unknown shard";
+    } else {
+      td::actor::send_closure(shard, &FullNodeShard::send_block_candidate, block_id, cc_seqno, validator_set_hash,
+                              std::move(data));
     }
-    td::actor::send_closure(shard, &FullNodeShard::send_block_candidate, block_id, cc_seqno, validator_set_hash,
-                            std::move(data));
-  }
-}
-
-void FullNodeImpl::send_out_msg_queue_proof_broadcast(td::Ref<OutMsgQueueProofBroadcast> broadcast) {
-  auto fast_sync_overlay = fast_sync_overlays_.choose_overlay(broadcast->dst_shard).first;
-  if (!fast_sync_overlay.empty()) {
-    td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_out_msg_queue_proof_broadcast,
-                            std::move(broadcast));
-  }
-}
-
-void FullNodeImpl::send_broadcast(BlockBroadcast broadcast, int mode) {
-  if (mode & broadcast_mode_custom) {
-    send_block_broadcast_to_custom_overlays(broadcast);
-  }
-  if (mode & broadcast_mode_fast_sync) {
-    auto fast_sync_overlay = fast_sync_overlays_.choose_overlay(broadcast.block_id.shard_full()).first;
-    if (!fast_sync_overlay.empty()) {
-      td::actor::send_closure(fast_sync_overlay, &FullNodeFastSyncOverlay::send_broadcast, broadcast.clone());
-    }
-  }
-  if (mode & broadcast_mode_public) {
-    auto shard = get_shard(broadcast.block_id.shard_full());
-    if (shard.empty()) {
-      VLOG(FULL_NODE_WARNING) << "dropping OUT broadcast to unknown shard";
-      return;
-    }
-    td::actor::send_closure(shard, &FullNodeShard::send_broadcast, std::move(broadcast));
   }
 }
 
 void FullNodeImpl::send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) {
+  if (mode & broadcast_mode_custom) {
+    send_block_finality_broadcast_to_custom_overlays(finality);
+  }
+  if (mode & broadcast_mode_protected) {
+    auto protected_overlay = protected_overlays_.choose_overlay(finality.block_id.shard_full(), true).first;
+    if (!protected_overlay.empty()) {
+      td::actor::send_closure(protected_overlay, &FullNodeProtectedOverlay::send_block_finality_broadcast,
+                              finality.clone());
+    }
+  }
   if (mode & broadcast_mode_public) {
     auto shard = get_shard(finality.block_id.shard_full());
     if (shard.empty()) {
-      VLOG(FULL_NODE_WARNING) << "dropping OUT block finality broadcast to unknown shard";
+      VLOG_IF(full_node, WARNING, public_overlays_enabled_) << "dropping OUT block finality broadcast to unknown shard";
       return;
     }
     td::actor::send_closure(shard, &FullNodeShard::send_block_finality_broadcast, std::move(finality));
@@ -762,7 +762,7 @@ void FullNodeImpl::download_block(BlockIdExt id, td::uint32 priority, td::Timest
   bool has_custom_overlay = !custom_overlays_.empty();
   bool shard_served_by_custom_overlay = false;
   for (auto &[name, custom_overlay] : custom_overlays_) {
-    if (!custom_overlay.params_.send_shard(id.shard_full())) {
+    if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(id.shard_full())) {
       continue;
     }
     shard_served_by_custom_overlay = true;
@@ -816,7 +816,7 @@ void FullNodeImpl::download_next_block(BlockIdExt prev_id, td::uint32 priority, 
   bool has_custom_overlay = !custom_overlays_.empty();
   bool shard_served_by_custom_overlay = false;
   for (auto &[name, custom_overlay] : custom_overlays_) {
-    if (!custom_overlay.params_.send_shard(prev_id.shard_full())) {
+    if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(prev_id.shard_full())) {
       continue;
     }
     shard_served_by_custom_overlay = true;
@@ -871,7 +871,7 @@ void FullNodeImpl::download_next_blocks(BlockHandle handle, td::uint32 priority,
   bool has_custom_overlay = !custom_overlays_.empty();
   bool shard_served_by_custom_overlay = false;
   for (auto &[name, custom_overlay] : custom_overlays_) {
-    if (!custom_overlay.params_.send_shard(prev_id.shard_full())) {
+    if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(prev_id.shard_full())) {
       continue;
     }
     shard_served_by_custom_overlay = true;
@@ -945,7 +945,7 @@ void FullNodeImpl::download_persistent_state(BlockIdExt id, BlockIdExt mastercha
 void FullNodeImpl::download_block_proof(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                              td::Promise<td::BufferSlice> promise) {
   for (auto &[name, custom_overlay] : custom_overlays_) {
-    if (!custom_overlay.params_.send_shard(block_id.shard_full())) continue;
+    if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(block_id.shard_full())) continue;
     for (auto &[local_id, actor] : custom_overlay.actors_) {
       record_public_overlay_sync_download(CustomOverlaySyncKind::Proof, PublicOverlaySyncReason::Fallback);
       start_download_race<td::BufferSlice>(
@@ -981,7 +981,7 @@ void FullNodeImpl::download_block_proof_from_public_overlay(BlockIdExt block_id,
 void FullNodeImpl::download_block_proof_link(BlockIdExt block_id, td::uint32 priority, td::Timestamp timeout,
                                              td::Promise<td::BufferSlice> promise) {
   for (auto &[name, custom_overlay] : custom_overlays_) {
-    if (!custom_overlay.params_.send_shard(block_id.shard_full())) continue;
+    if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(block_id.shard_full())) continue;
     for (auto &[local_id, actor] : custom_overlay.actors_) {
       record_public_overlay_sync_download(CustomOverlaySyncKind::Proof, PublicOverlaySyncReason::Fallback);
       start_download_race<td::BufferSlice>(
@@ -1031,7 +1031,7 @@ void FullNodeImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull sh
                                     td::Promise<std::string> promise) {
   std::vector<adnl::AdnlNodeIdShort> archive_hint_peers;
   for (const auto &[_, custom_overlay] : custom_overlays_) {
-    if (!custom_overlay.params_.send_shard(shard_prefix)) {
+    if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(shard_prefix)) {
       continue;
     }
     for (const auto &peer : custom_overlay.params_.nodes_) {
@@ -1055,7 +1055,7 @@ void FullNodeImpl::download_archive(BlockSeqno masterchain_seqno, ShardIdFull sh
     bool has_custom_overlay = !custom_overlays_.empty();
     bool shard_served_by_custom_overlay = false;
     for (auto &[name, custom_overlay] : custom_overlays_) {
-      if (!custom_overlay.params_.send_shard(shard_prefix)) {
+      if (!custom_overlay.params_.send_queries_ || !custom_overlay.params_.send_shard(shard_prefix)) {
         continue;
       }
       shard_served_by_custom_overlay = true;
@@ -1216,7 +1216,7 @@ void FullNodeImpl::new_key_block(BlockHandle handle) {
   if (handle->id().seqno() == 0) {
     auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<ShardState>> R) {
       if (R.is_error()) {
-        VLOG(FULL_NODE_WARNING) << "failed to get zero state: " << R.move_as_error();
+        VLOG(full_node, WARNING) << "failed to get zero state: " << R.move_as_error();
       } else {
         auto s = td::Ref<MasterchainState>{R.move_as_ok()};
         CHECK(s.not_null());
@@ -1229,7 +1229,7 @@ void FullNodeImpl::new_key_block(BlockHandle handle) {
     CHECK(handle->is_key_block());
     auto P = td::PromiseCreator::lambda([SelfId = actor_id(this)](td::Result<td::Ref<ProofLink>> R) {
       if (R.is_error()) {
-        VLOG(FULL_NODE_WARNING) << "failed to get key block proof: " << R.move_as_error();
+        VLOG(full_node, WARNING) << "failed to get key block proof: " << R.move_as_error();
       } else {
         td::actor::send_closure(SelfId, &FullNodeImpl::got_key_block_config,
                                 R.ok()->get_key_block_config().move_as_ok());
@@ -1240,77 +1240,76 @@ void FullNodeImpl::new_key_block(BlockHandle handle) {
   }
 }
 
-void FullNodeImpl::process_block_broadcast(BlockBroadcast broadcast, bool signatures_checked, bool from_custom_overlay,
-                                           bool send_to_custom) {
-  const auto block_id = broadcast.block_id;
-  const auto trace = broadcast.trace;
-  const bool final_known = !broadcast.sig_set.is_null();
-  const bool final = final_known && broadcast.sig_set->is_final();
-  const char *source = from_custom_overlay ? "custom" : "public";
-  if (from_custom_overlay) {
-    log_block_propagation_stage(broadcast, "fullnode.process", source, "ok", {}, trace.custom_deserialized_at);
-  }
-  if (from_custom_overlay) {
-    record_custom_overlay_block_broadcast_received();
-  }
+void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast finality, BroadcastSource source,
+                                                    bool send_to_custom) {
   if (send_to_custom) {
-    send_block_broadcast_to_custom_overlays(broadcast);
+    send_block_finality_broadcast_to_custom_overlays(finality);
   }
-  auto new_block_broadcast = static_cast<void (ValidatorManagerInterface::*)(
-      BlockBroadcast, bool, td::Promise<td::Unit>, bool)>(&ValidatorManagerInterface::new_block_broadcast);
-  td::actor::send_closure(validator_manager_, new_block_broadcast, std::move(broadcast),
-                          signatures_checked, [block_id, trace, final_known, final, source](td::Result<td::Unit> R) {
+  if (opts_.public_rebroadcast_enabled_ &&
+      (source == BroadcastSource::protected_overlay || source == BroadcastSource::custom_overlay)) {
+    auto rebroadcast_source = source == BroadcastSource::protected_overlay ? PublicRebroadcastSource::protected_overlay
+                                                                           : PublicRebroadcastSource::custom_overlay;
+    record_public_rebroadcast_arrival(finality.block_id, PublicRebroadcastType::finality, rebroadcast_source);
+    if (!public_rebroadcasted_finalities_.contains(finality.block_id)) {
+      public_rebroadcasted_finalities_.put(finality.block_id, {});
+      record_public_rebroadcast(finality.block_id, PublicRebroadcastType::finality, rebroadcast_source);
+      send_block_finality_broadcast(finality.clone(), broadcast_mode_public);
+    }
+  }
+  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::got_block_finality, finality.block_id,
+                          finality.sig_set, source, [id = finality.block_id](td::Result<> R) {
                             if (R.is_error()) {
-                              auto error = R.move_as_error();
-                              log_block_propagation_stage(block_id, trace, "fullnode.process", source, final_known, final,
-                                                          error.code() == ErrorCode::notready ? "drop" : "error",
-                                                          error.to_string(), trace.custom_deserialized_at);
-                              if (error.code() == ErrorCode::notready) {
-                                LOG(DEBUG) << "dropped broadcast: " << error;
-                              } else {
-                                LOG(INFO) << "dropped broadcast: " << error;
-                              }
+                              VLOG(full_node, DEBUG)
+                                  << "Block finality broadcast for " << id << " : " << R.move_as_error();
                             }
-                          },
-                          from_custom_overlay);
+                          });
 }
 
 void FullNodeImpl::process_block_candidate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
                                                      td::uint32 validator_set_hash, td::BufferSlice data,
-                                                     bool send_to_custom) {
+                                                     BroadcastSource source, bool send_to_custom) {
   if (send_to_custom) {
     send_block_candidate_broadcast_to_custom_overlays(block_id, cc_seqno, validator_set_hash, data);
   }
-  auto new_block_candidate_broadcast = static_cast<td::actor::Task<> (ValidatorManagerInterface::*)(
-      BlockIdExt, CatchainSeqno, td::BufferSlice)>(&ValidatorManagerInterface::new_block_candidate_broadcast);
-  td::actor::ask(validator_manager_, new_block_candidate_broadcast, block_id, cc_seqno,
-                 std::move(data))
-      .detach();
-}
-
-void FullNodeImpl::process_block_finality_broadcast(BlockFinalityBroadcast finality) {
-  td::actor::ask(validator_manager_, &ValidatorManagerInterface::new_block_finality_broadcast, std::move(finality),
-                 BroadcastSource::public_overlay)
-      .detach();
-}
-
-void FullNodeImpl::process_shard_block_info_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno,
-                                                      td::BufferSlice data, bool send_to_custom) {
-  if (send_to_custom) {
-    send_shard_block_info_to_custom_overlays(block_id, cc_seqno, data);
-  } else {
-    custom_overlay_shard_descriptions_rebroadcast_suppressed_total.fetch_add(1, std::memory_order_relaxed);
-    auto now = td::Time::now();
-    if (now >= custom_overlay_shard_guard_log_at_) {
-      custom_overlay_shard_guard_log_at_ = now + 10.0;
-      LOG(WARNING) << "[custom-overlay-loop-guard] stage=shard_description.rebroadcast_suppressed block=" << block_id
-                   << " received=" << custom_overlay_shard_descriptions_received_total.load(std::memory_order_relaxed)
-                   << " suppressed=" << custom_overlay_shard_descriptions_rebroadcast_suppressed_total.load(std::memory_order_relaxed)
-                   << " sent=" << custom_overlay_shard_descriptions_sent_total.load(std::memory_order_relaxed);
+  if (opts_.public_rebroadcast_enabled_ &&
+      (source == BroadcastSource::protected_overlay || source == BroadcastSource::custom_overlay)) {
+    auto rebroadcast_source = source == BroadcastSource::protected_overlay ? PublicRebroadcastSource::protected_overlay
+                                                                           : PublicRebroadcastSource::custom_overlay;
+    record_public_rebroadcast_arrival(block_id, PublicRebroadcastType::candidate, rebroadcast_source);
+    if (!public_rebroadcasted_candidates_.contains(block_id)) {
+      public_rebroadcasted_candidates_.put(block_id, {});
+      record_public_rebroadcast(block_id, PublicRebroadcastType::candidate, rebroadcast_source);
+      send_block_candidate(block_id, cc_seqno, validator_set_hash, data.clone(), broadcast_mode_public);
     }
   }
-  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::new_shard_block_description_broadcast,
-                          block_id, cc_seqno, std::move(data));
+  td::actor::send_closure(validator_manager_, &ValidatorManagerInterface::add_cached_block_data, block_id, cc_seqno,
+                          std::move(data), source, [block_id](td::Result<> R) {
+                            if (R.is_error()) {
+                              VLOG(full_node, DEBUG)
+                                  << "Block candidate broadcast for " << block_id << " : " << R.move_as_error();
+                            }
+                          });
+}
+
+void FullNodeImpl::record_public_rebroadcast_arrival(const BlockIdExt &block_id, PublicRebroadcastType type,
+                                                     PublicRebroadcastSource source) {
+  auto chain = block_id.is_masterchain() ? overlay::OverlayChain::master : overlay::OverlayChain::shard;
+  rebroadcaster_metrics_.arrivals.at(chain, type, source).inc();
+}
+
+void FullNodeImpl::record_public_rebroadcast(const BlockIdExt &block_id, PublicRebroadcastType type,
+                                             PublicRebroadcastSource source) {
+  auto chain = block_id.is_masterchain() ? overlay::OverlayChain::master : overlay::OverlayChain::shard;
+  rebroadcaster_metrics_.broadcasts.at(chain, type, source).inc();
+  rebroadcaster_metrics_.last_broadcast_timestamp_seconds.at(chain, type).set(td::Clocks::system());
+}
+
+td::actor::Task<> FullNodeImpl::collect(metrics::Context ctx) {
+  auto rebroadcaster = ctx.with_name("rebroadcaster");
+  rebroadcaster.collect(metrics::Gauge<td::uint64>{opts_.public_rebroadcast_enabled_}, "enabled");
+  rebroadcaster.collect(metrics::Gauge<td::uint64>{opts_.public_rebroadcast_fanout_}, "configured_fanout");
+  rebroadcaster.collect(rebroadcaster_metrics_);
+  co_return {};
 }
 
 void FullNodeImpl::get_out_msg_queue_query_token(td::Promise<std::unique_ptr<ActionToken>> promise) {
@@ -1328,20 +1327,179 @@ void FullNodeImpl::update_validator_telemetry_collector() {
     validator_telemetry_collector_key_ = PublicKeyHash::zero();
     return;
   }
-  if (fast_sync_overlays_.get_masterchain_overlay_for(adnl::AdnlNodeIdShort{validator_telemetry_collector_key_})
+  if (protected_overlays_.get_masterchain_overlay_for(adnl::AdnlNodeIdShort{validator_telemetry_collector_key_})
           .empty()) {
-    auto [actor, adnl_id] = fast_sync_overlays_.choose_overlay(ShardIdFull{masterchainId});
+    auto [actor, adnl_id] = protected_overlays_.choose_overlay(ShardIdFull{masterchainId});
     validator_telemetry_collector_key_ = adnl_id.pubkey_hash();
     if (!actor.empty()) {
-      td::actor::send_closure(actor, &FullNodeFastSyncOverlay::collect_validator_telemetry,
+      td::actor::send_closure(actor, &FullNodeProtectedOverlay::collect_validator_telemetry,
                               validator_telemetry_filename_);
     }
   }
 }
 
+void FullNodeImpl::set_plumtree_stats_filename(std::string value) {
+  if (plumtree_stats_file_.is_open()) {
+    plumtree_stats_file_.close();
+  }
+  plumtree_stats_filename_ = std::move(value);
+  if (!plumtree_stats_filename_.empty()) {
+    LOG(WARNING) << "Collecting Plumtree stats to " << plumtree_stats_filename_;
+    plumtree_stats_file_.open(plumtree_stats_filename_, std::ios_base::app);
+    if (!plumtree_stats_file_.is_open()) {
+      LOG(WARNING) << "Cannot open file " << plumtree_stats_filename_ << " for Plumtree stats";
+    }
+  }
+  update_plumtree_stats_collector();
+}
+
+void FullNodeImpl::update_plumtree_stats_collector() {
+  auto collector =
+      protected_overlays_.get_masterchain_overlay_for(adnl::AdnlNodeIdShort{plumtree_stats_collector_key_});
+  if (plumtree_stats_filename_.empty()) {
+    if (!collector.empty()) {
+      td::actor::send_closure(collector, &FullNodeProtectedOverlay::set_collect_plumtree_stats, false);
+    }
+    plumtree_stats_collector_key_ = PublicKeyHash::zero();
+    return;
+  }
+  if (collector.empty()) {
+    auto [actor, adnl_id] = protected_overlays_.choose_overlay(ShardIdFull{masterchainId});
+    if (actor.empty()) {
+      plumtree_stats_collector_key_ = PublicKeyHash::zero();
+      return;
+    }
+    plumtree_stats_collector_key_ = adnl_id.pubkey_hash();
+    td::actor::send_closure(actor, &FullNodeProtectedOverlay::set_collect_plumtree_stats, true);
+  }
+}
+
+void FullNodeImpl::dump_plumtree_stats(overlay::OverlayIdShort stats_overlay, std::string overlay_type,
+                                       tl_object_ptr<ton_api::tonNode_shardId> shard, adnl::AdnlNodeIdShort src,
+                                       std::vector<tl_object_ptr<ton_api::overlay_plumtreeStatsRecord>> records) {
+  if (!plumtree_stats_file_.is_open() || !shard || records.empty()) {
+    return;
+  }
+  VLOG(full_node, DEBUG) << "Got " << records.size() << " Plumtree stats records from " << src;
+  auto dump = create_tl_object<ton_api::overlay_plumtreeStatsDump>(
+      stats_overlay.bits256_value(), std::move(overlay_type), std::move(shard), src.bits256_value(),
+      td::Clocks::system(), std::move(records));
+  if (!write_jsonl(plumtree_stats_file_, *dump, "Plumtree stats")) {
+    return;
+  }
+  auto size = plumtree_stats_file_.tellp();
+  if (size < 0 || static_cast<td::uint64>(size) <= k_plumtree_stats_file_limit) {
+    return;
+  }
+  plumtree_stats_file_.close();
+  auto backup = plumtree_stats_filename_ + ".1";
+  if (std::rename(plumtree_stats_filename_.c_str(), backup.c_str()) != 0) {
+    VLOG(full_node, WARNING) << "Failed to rotate Plumtree stats file " << plumtree_stats_filename_;
+  }
+  plumtree_stats_file_.open(plumtree_stats_filename_, std::ios_base::trunc | std::ios_base::out);
+  if (!plumtree_stats_file_.is_open()) {
+    LOG(WARNING) << "Cannot reopen file " << plumtree_stats_filename_ << " for Plumtree stats";
+  }
+}
+
+void FullNodeImpl::alarm() {
+  alarm_timestamp() = td::Timestamp::never();
+  if (enable_public_overlays_at_ && enable_public_overlays_at_.is_in_past()) {
+    update_protected_and_public_overlays();
+  }
+  schedule_plumtree_stats_exchange();
+  alarm_timestamp().relax(enable_public_overlays_at_);
+}
+
+void FullNodeImpl::schedule_plumtree_stats_exchange() {
+  bool is_validator = std::any_of(local_keys_.begin(), local_keys_.end(),
+                                  [&](const PublicKeyHash &key) { return current_validators_.contains(key); });
+  if (!is_validator && plumtree_stats_filename_.empty()) {
+    // The validator set changes over time; check again later.
+    plumtree_stats_exchange_at_ = td::Timestamp::never();
+    alarm_timestamp().relax(td::Timestamp::in(60.0));
+    return;
+  }
+  auto now = td::Clocks::system();
+  auto epoch_duration = overlay::PlumtreeFecOptions{}.stats_epoch_duration_;
+  auto epoch = static_cast<td::int64>(now / epoch_duration);
+  double min_delay = epoch_duration * PLUMTREE_STATS_EXCHANGE_FROM;
+  double max_delay = epoch_duration * PLUMTREE_STATS_EXCHANGE_TO;
+  if (epoch != plumtree_stats_exchange_epoch_) {
+    plumtree_stats_exchange_epoch_ = epoch;
+    double at = static_cast<double>(epoch) * epoch_duration + min_delay +
+                td::Random::fast(0, 1000000) * 1e-6 * (max_delay - min_delay);
+    plumtree_stats_exchange_at_ = td::Timestamp::in(std::max(at - now, 0.0));
+  }
+  if (plumtree_stats_exchange_at_ && plumtree_stats_exchange_at_.is_in_past()) {
+    plumtree_stats_exchange_at_ = td::Timestamp::never();
+    start_plumtree_stats_exchange(is_validator);
+  }
+  if (plumtree_stats_exchange_at_) {
+    alarm_timestamp().relax(plumtree_stats_exchange_at_);
+  } else {
+    // Wake up at the start of the next epoch's exchange window.
+    double next = static_cast<double>(epoch + 1) * epoch_duration + min_delay;
+    alarm_timestamp().relax(td::Timestamp::in(std::max(next - now, 1.0)));
+  }
+}
+
+void FullNodeImpl::start_plumtree_stats_exchange(bool exchange_protected) {
+  if (exchange_protected) {
+    auto masterchain_overlay = protected_overlays_.choose_overlay(ShardIdFull{masterchainId}, true).first;
+    if (!masterchain_overlay.empty()) {
+      protected_overlays_.send_plumtree_stats(masterchain_overlay, PLUMTREE_STATS_EXCHANGE_OVERLAYS_LIMIT);
+    }
+  }
+
+  if (!plumtree_stats_file_.is_open()) {
+    return;
+  }
+  for (const auto &[shard, info] : shards_) {
+    if (info.actor.empty()) {
+      continue;
+    }
+    auto X = create_hash_tl_object<ton_api::tonNode_shardPublicOverlayId>(shard.workchain, shard.shard,
+                                                                          zero_state_file_hash_);
+    td::BufferSlice b{32};
+    b.as_slice().copy_from(as_slice(X));
+    auto stats_overlay = overlay::OverlayIdFull{std::move(b)}.compute_short_id();
+    td::actor::send_closure(
+        overlays_, &overlay::Overlays::get_plumtree_stats_records, adnl_id_, stats_overlay,
+        td::PromiseCreator::lambda(
+            [SelfId = actor_id(this), stats_overlay, shard,
+             src = adnl_id_](td::Result<std::vector<tl_object_ptr<ton_api::overlay_plumtreeStatsRecord>>> R) mutable {
+              if (R.is_error()) {
+                VLOG(full_node, WARNING) << "Failed to get public Plumtree stats records: " << R.move_as_error();
+                return;
+              }
+              auto records = R.move_as_ok();
+              if (records.empty()) {
+                return;
+              }
+              td::actor::send_closure(SelfId, &FullNodeImpl::dump_plumtree_stats, stats_overlay, std::string{"public"},
+                                      create_tl_shard_id(shard), src, std::move(records));
+            }));
+  }
+}
+
+td::actor::Task<td::BufferSlice> FullNodeImpl::handle_query(td::BufferSlice query, adnl::AdnlNodeIdShort src,
+                                                            QuerySource source) {
+  switch (source) {
+    case QuerySource::public_overlay:
+      return query_handler_public_.handle_query(std::move(query), src, source);
+    case QuerySource::protected_overlay:
+      return query_handler_protected_.handle_query(std::move(query), src, source);
+    case QuerySource::custom_overlay:
+      return query_handler_custom_.handle_query(std::move(query), src, source);
+    default:
+      UNREACHABLE();  // full-node master queries are processed in FullNodeMaster actor
+  }
+}
+
 void FullNodeImpl::start_up() {
   toncenter::submit(td::Slice());
-  update_shard_actor(ShardIdFull{masterchainId}, true, true);
+  set_public_overlays_enabled(true);
   class Callback : public ValidatorManagerInterface::Callback {
    public:
     void initial_read_complete(BlockHandle handle) override {
@@ -1363,19 +1521,10 @@ void FullNodeImpl::start_up() {
     void send_ext_message_to_public(AccountIdPrefixFull dst, td::BufferSlice data) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_ext_message_to_public, dst, std::move(data));
     }
-    void send_shard_block_info(BlockIdExt block_id, CatchainSeqno cc_seqno, td::BufferSlice data) override {
-      td::actor::send_closure(id_, &FullNodeImpl::send_shard_block_info, block_id, cc_seqno, std::move(data));
-    }
     void send_block_candidate(BlockIdExt block_id, CatchainSeqno cc_seqno, td::uint32 validator_set_hash,
                               td::BufferSlice data, int mode) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_block_candidate, block_id, cc_seqno, validator_set_hash,
                               std::move(data), mode);
-    }
-    void send_out_msg_queue_proof_broadcast(td::Ref<OutMsgQueueProofBroadcast> broadcast) override {
-      td::actor::send_closure(id_, &FullNodeImpl::send_out_msg_queue_proof_broadcast, std::move(broadcast));
-    }
-    void send_broadcast(validator::BlockBroadcast broadcast, int mode) override {
-      td::actor::send_closure(id_, &FullNodeImpl::send_broadcast, std::move(broadcast), mode);
     }
     void send_block_finality_broadcast(BlockFinalityBroadcast finality, int mode) override {
       td::actor::send_closure(id_, &FullNodeImpl::send_block_finality_broadcast, std::move(finality), mode);
@@ -1442,11 +1591,11 @@ void FullNodeImpl::update_private_overlays() {
   }
 
   update_validator_telemetry_collector();
+  update_plumtree_stats_collector();
   if (local_keys_.empty()) {
     return;
   }
 }
-
 void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
   auto old_actors = std::move(overlay.actors_);
   overlay.actors_.clear();
@@ -1459,7 +1608,7 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
         old_actors.erase(it);
       } else {
         overlay.actors_[local_id] = td::actor::create_actor<FullNodeCustomOverlay>(
-            "CustomOverlay", local_id, params, zero_state_file_hash_, opts_, keyring_, adnl_, quic_, rldp2_, overlays_,
+            "CustomOverlay", local_id, params, zero_state_file_hash_, opts_, keyring_, adnl_, quic_, overlays_,
             validator_manager_, actor_id(this), custom_limiter_);
       }
     }
@@ -1486,32 +1635,16 @@ void FullNodeImpl::update_custom_overlay(CustomOverlayInfo &overlay) {
   }
 }
 
-void FullNodeImpl::send_block_broadcast_to_custom_overlays(const BlockBroadcast &broadcast) {
-  constexpr td::uint32 sent_non_final_broadcast = 1;
-  constexpr td::uint32 sent_final_broadcast = 2;
-  auto sent_flag = !broadcast.sig_set.is_null() && broadcast.sig_set->is_final() ? sent_final_broadcast
-                                                                                 : sent_non_final_broadcast;
-  auto *sent_flags = custom_overlays_sent_broadcasts_.get_if_exists(broadcast.block_id);
-  if (sent_flags && (*sent_flags & sent_flag)) {
+void FullNodeImpl::send_block_finality_broadcast_to_custom_overlays(const BlockFinalityBroadcast &finality) {
+  if (custom_overlays_sent_finality_.contains(finality.block_id)) {
     return;
   }
-  custom_overlays_sent_broadcasts_.put(broadcast.block_id, (sent_flags ? *sent_flags : 0) | sent_flag);
+  custom_overlays_sent_finality_.put(finality.block_id, {});
   for (auto &[_, private_overlay] : custom_overlays_) {
-    if (private_overlay.params_.send_shard(broadcast.block_id.shard_full())) {
+    if (private_overlay.params_.send_shard(finality.block_id.shard_full())) {
       for (auto &[local_id, actor] : private_overlay.actors_) {
-        if (private_overlay.params_.block_senders_.find(local_id) != private_overlay.params_.block_senders_.end()) {
-          auto trace = broadcast.trace;
-          if (trace.overlay_name.empty()) {
-            trace.overlay_name = private_overlay.params_.name_;
-          }
-          if (trace.src_adnl.empty()) {
-            trace.src_adnl = local_id.bits256_value().to_hex();
-          }
-          log_block_propagation_stage(broadcast.block_id, trace, "fullnode.send_custom",
-                                      broadcast.trace.enabled ? "custom" : "public", !broadcast.sig_set.is_null(),
-                                      !broadcast.sig_set.is_null() && broadcast.sig_set->is_final(), "ok", {}, 0.0,
-                                      true);
-          td::actor::send_closure(actor, &FullNodeCustomOverlay::send_broadcast, broadcast.clone());
+        if (private_overlay.params_.block_senders_.contains(local_id)) {
+          td::actor::send_closure(actor, &FullNodeCustomOverlay::send_block_finality_broadcast, finality.clone());
         }
       }
     }
@@ -1521,14 +1654,14 @@ void FullNodeImpl::send_block_broadcast_to_custom_overlays(const BlockBroadcast 
 void FullNodeImpl::send_block_candidate_broadcast_to_custom_overlays(const BlockIdExt &block_id, CatchainSeqno cc_seqno,
                                                                      td::uint32 validator_set_hash,
                                                                      const td::BufferSlice &data) {
-  if (custom_overlays_sent_block_candidates_.contains(block_id)) {
+  if (custom_overlays_sent_broadcasts_.contains(block_id)) {
     return;
   }
-  custom_overlays_sent_block_candidates_.put(block_id, {});
+  custom_overlays_sent_broadcasts_.put(block_id, {});
   for (auto &[_, private_overlay] : custom_overlays_) {
     if (private_overlay.params_.send_shard(block_id.shard_full())) {
       for (auto &[local_id, actor] : private_overlay.actors_) {
-        if (private_overlay.params_.block_senders_.find(local_id) != private_overlay.params_.block_senders_.end()) {
+        if (private_overlay.params_.block_senders_.contains(local_id)) {
           td::actor::send_closure(actor, &FullNodeCustomOverlay::send_block_candidate, block_id, cc_seqno,
                                   validator_set_hash, data.clone());
         }
@@ -1537,29 +1670,9 @@ void FullNodeImpl::send_block_candidate_broadcast_to_custom_overlays(const Block
   }
 }
 
-void FullNodeImpl::send_shard_block_info_to_custom_overlays(BlockIdExt block_id, CatchainSeqno cc_seqno,
-                                                            const td::BufferSlice &data) {
-  if (custom_overlays_sent_shard_block_desc_.contains(block_id)) {
-    custom_overlay_shard_descriptions_deduplicated_total.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
-  custom_overlays_sent_shard_block_desc_.put(block_id, {});
-  for (auto &[_, private_overlay] : custom_overlays_) {
-    if (private_overlay.params_.send_shard(block_id.shard_full())) {
-      for (auto &[local_id, actor] : private_overlay.actors_) {
-        if (private_overlay.params_.block_senders_.contains(local_id)) {
-          custom_overlay_shard_descriptions_sent_total.fetch_add(1, std::memory_order_relaxed);
-          td::actor::send_closure(actor, &FullNodeCustomOverlay::send_shard_block_info, block_id, cc_seqno,
-                                  data.clone());
-        }
-      }
-    }
-  }
-}
-
 FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
                            td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-                           td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<quic::QuicSender> quic,
+                           td::actor::ActorId<quic::QuicSender> quic,
                            td::actor::ActorId<dht::Dht> dht, td::actor::ActorId<overlay::Overlays> overlays,
                            td::actor::ActorId<ValidatorManagerInterface> validator_manager,
                            td::actor::ActorId<adnl::AdnlExtClient> client, std::string db_root,
@@ -1568,7 +1681,6 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , zero_state_file_hash_(zero_state_file_hash)
     , keyring_(keyring)
     , adnl_(adnl)
-    , rldp2_(rldp2)
     , quic_(quic)
     , dht_(dht)
     , overlays_(overlays)
@@ -1577,17 +1689,21 @@ FullNodeImpl::FullNodeImpl(adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_fi
     , db_root_(db_root)
     , started_promise_(std::move(started_promise))
     , opts_(opts)
-    , limiter_(make_limiter(opts))
-    , custom_limiter_(make_limiter(opts)) {
+    , limiter_(make_rate_limiter(opts.rate_limit_public_))
+    , custom_limiter_(make_rate_limiter(opts.rate_limit_custom_))
+    , protected_overlays_(opts.config_)
+    , query_handler_public_(validator_manager, make_rate_limiter(opts.rate_limit_public_))
+    , query_handler_protected_(validator_manager, make_rate_limiter(opts.rate_limit_protected_))
+    , query_handler_custom_(validator_manager, make_rate_limiter(opts.rate_limit_custom_)) {
 }
 
 td::actor::ActorOwn<FullNode> FullNode::create(
     adnl::AdnlNodeIdShort adnl_id, FileHash zero_state_file_hash, FullNodeOptions opts,
     td::actor::ActorId<keyring::Keyring> keyring, td::actor::ActorId<adnl::Adnl> adnl,
-    td::actor::ActorId<rldp2::Rldp> rldp2, td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<dht::Dht> dht,
+    td::actor::ActorId<quic::QuicSender> quic, td::actor::ActorId<dht::Dht> dht,
     td::actor::ActorId<overlay::Overlays> overlays, td::actor::ActorId<ValidatorManagerInterface> validator_manager,
     td::actor::ActorId<adnl::AdnlExtClient> client, std::string db_root, td::Promise<td::Unit> started_promise) {
-  return td::actor::create_actor<FullNodeImpl>("fullnode", adnl_id, zero_state_file_hash, opts, keyring, adnl, rldp2,
+  return td::actor::create_actor<FullNodeImpl>("fullnode", adnl_id, zero_state_file_hash, opts, keyring, adnl,
                                                quic, dht, overlays, validator_manager, client, db_root,
                                                std::move(started_promise));
 }
@@ -1617,32 +1733,40 @@ CustomOverlayParams CustomOverlayParams::fetch(const ton_api::engine_validator_c
     if (node->block_sender_) {
       c.block_senders_.emplace(node->adnl_id_);
     }
+    if (node->accept_queries_) {
+      c.accept_queries_.emplace(node->adnl_id_);
+    }
   }
   for (const auto &shard : f.sender_shards_) {
     c.sender_shards_.push_back(create_shard_id(shard));
   }
   c.skip_public_msg_send_ = f.skip_public_msg_send_;
-  c.use_quic_ = f.use_quic_;
+  // Older dTON configs use use_quic without explicit query roles.
+  c.send_queries_ = f.send_queries_ || f.use_quic_;
+  if (f.use_quic_ && !f.send_queries_ && c.accept_queries_.empty()) {
+    c.accept_queries_.insert(c.nodes_.begin(), c.nodes_.end());
+  }
   return c;
 }
 
-decltype(FullNodeImpl::limiter_) FullNodeImpl::make_limiter(const FullNodeOptions &opts) {
-  double w_size = opts.ratelimit_window_size_;
-  size_t h_limit = opts.ratelimit_heavy_;
-  size_t m_limit = opts.ratelimit_medium_;
-  size_t g_limit = opts.ratelimit_global_;
-  size_t s_limit = 200;
+std::shared_ptr<RateLimiter<>> FullNodeImpl::make_rate_limiter(const FullNodeOptions::RateLimiterParams &params) {
+  double w_size = params.window_size_;
   return std::make_shared<RateLimiter<>>(
-      RateLimit{w_size, g_limit}, RateLimit{w_size, h_limit},
-      std::set<int32_t>{ton_api::tonNode_getArchiveSlice::ID, ton_api::tonNode_downloadPersistentStateSliceV2::ID,
-                        ton_api::tonNode_downloadZeroState::ID},
-      RateLimit{w_size, m_limit},
-      std::set<int32_t>{ton_api::tonNode_downloadBlock::ID, ton_api::tonNode_downloadBlockFull::ID,
-                        ton_api::tonNode_downloadNextBlockFull::ID, ton_api::tonNode_downloadNextBlocksFull::ID,
-                        ton_api::tonNode_downloadBlockProof::ID, ton_api::tonNode_downloadBlockProofLink::ID,
-                        ton_api::tonNode_downloadKeyBlockProof::ID,
-                        ton_api::tonNode_downloadKeyBlockProofLink::ID, ton_api::tonNode_getOutMsgQueueProof::ID},
-      RateLimit{w_size, s_limit}, std::set<int32_t>{});
+      RateLimit{w_size, params.limit_global_}, RateLimit{w_size, params.limit_heavy_},
+      std::set{ton_api::tonNode_getArchiveSlice::ID, ton_api::tonNode_downloadPersistentStateSliceV2::ID,
+               ton_api::tonNode_downloadZeroState::ID},
+      RateLimit{w_size, params.limit_medium_},
+      std::set{ton_api::tonNode_downloadBlock::ID, ton_api::tonNode_downloadBlockFull::ID,
+               ton_api::tonNode_downloadNextBlockFull::ID, ton_api::tonNode_downloadNextBlocksFull::ID,
+               ton_api::tonNode_downloadBlockProof::ID, ton_api::tonNode_downloadBlockProofLink::ID,
+               ton_api::tonNode_downloadKeyBlockProof::ID, ton_api::tonNode_downloadKeyBlockProofLink::ID,
+               ton_api::tonNode_getOutMsgQueueProof::ID, ton_api::tonNode_prepareKeyBlockProof::ID},
+      RateLimit{w_size, params.limit_small_},
+      std::set{ton_api::tonNode_getNextBlockDescription::ID, ton_api::tonNode_getNextBlocksDescription::ID,
+               ton_api::tonNode_prepareBlockProof::ID, ton_api::tonNode_prepareBlock::ID,
+               ton_api::tonNode_prepareZeroState::ID, ton_api::tonNode_getNextKeyBlockIds::ID,
+               ton_api::tonNode_getArchiveInfo::ID, ton_api::tonNode_getShardArchiveInfo::ID,
+               ton_api::tonNode_preparePersistentState::ID, ton_api::tonNode_getPersistentStateSizeV2::ID});
 }
 
 }  // namespace fullnode

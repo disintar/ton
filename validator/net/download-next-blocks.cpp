@@ -140,9 +140,8 @@ td::actor::Task<> DownloadNextBlocks::run() {
   }
   auto [task, promise] = td::actor::StartedTask<td::BufferSlice>::make_bridge();
   if (client_.empty()) {
-    td::actor::send_closure(overlays_, &overlay::Overlays::send_query_via, download_from_, local_id_, overlay_id_,
-                            "get_next_blocks", std::move(promise), std::min(timeout_, td::Timestamp::in(5.0)), std::move(query), max_size,
-                            rldp_);
+    td::actor::send_closure(overlays_, &overlay::Overlays::send_query, download_from_, local_id_, overlay_id_,
+                            "get_next_blocks", std::move(promise), std::min(timeout_, td::Timestamp::in(5.0)), std::move(query), max_size);
   } else {
     td::actor::send_closure(client_, &adnl::AdnlExtClient::send_query, "get_next_blocks",
                             create_serialize_tl_object_suffix<ton_api::tonNode_query>(std::move(query)),
@@ -182,14 +181,15 @@ td::actor::Task<> DownloadNextBlocks::process_block(tl_object_ptr<ton_api::tonNo
   Ref<vm::Cell> prev_state_root;
   if (requires_state) {
     CHECK(obj->get_id() == ton_api::tonNode_dataFullCompressedV2::ID);
-    // Keep ownership in obj across the state wait: deserialize_block_full below still needs
-    // both the proof and compressed payload. Moving it into a branch-local pointer frees it.
-    const auto *compressed_v2 = static_cast<const ton_api::tonNode_dataFullCompressedV2 *>(obj.get());
+    auto compressed_v2 = static_cast<const ton_api::tonNode_dataFullCompressedV2 *>(obj.get());
     BlockIdExt id = create_block_id(compressed_v2->id_);
     auto prev_blocks =
         CO_TRY(extract_prev_blocks_from_proof(compressed_v2->proof_.as_slice(), id).trace("extract prev blocks"));
     if (prev_blocks != std::vector{handle_->id()}) {
-      co_return td::Status::Error("prev block id mismatch");
+      co_return td::Status::Error(ErrorCode::protoviolation, "prev block id mismatch");
+    }
+    if (handle_->inited_next() && handle_->one_next(true) != id) {
+      co_return td::Status::Error(ErrorCode::protoviolation, "next block id mismatch");
     }
     auto prev_state = co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::wait_block_state, handle_,
                                               priority_, td::Timestamp::in(5.0), true)
@@ -204,10 +204,10 @@ td::actor::Task<> DownloadNextBlocks::process_block(tl_object_ptr<ton_api::tonNo
                                 prev_state_root)
              .trace("deserialize block"));
   if (is_link) {
-    co_return td::Status::Error(ErrorCode::notready, "node doesn't have proof for this block");
+    co_return td::Status::Error(ErrorCode::protoviolation, "node doesn't have proof for this block");
   }
   if (td::sha256_bits256(block_data.as_slice()) != id.file_hash) {
-    co_return td::Status::Error(ErrorCode::notready, "received data with bad hash");
+    co_return td::Status::Error(ErrorCode::protoviolation, "received data with bad hash");
   }
   co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::validate_block_is_next_proof, handle_->id(),
                           id, std::move(proof));
@@ -215,7 +215,7 @@ td::actor::Task<> DownloadNextBlocks::process_block(tl_object_ptr<ton_api::tonNo
   handle_ = co_await td::actor::ask(validator_manager_, &ValidatorManagerInterface::got_next_masterchain_block,
                                     std::move(result));
   success_ = true;
-  VLOG(FULL_NODE_DEBUG) << "Downloaded block " << id;
+  VLOG(full_node, DEBUG) << "Downloaded block " << id;
   co_return {};
 }
 

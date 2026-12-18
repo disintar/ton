@@ -73,8 +73,6 @@ set(VALIDATOR_HEADERS
   queue-size-counter.hpp
   validator-telemetry.hpp
   storage-stat-cache.hpp
-  shard-block-verifier.hpp
-  shard-block-retainer.hpp
   global-balance-calculator.hpp
   impl/global-balance-calculator-internal.hpp
 
@@ -102,8 +100,6 @@ set(VALIDATOR_SOURCE
   validate-broadcast.cpp
   validator-telemetry.cpp
   storage-stat-cache.cpp
-  shard-block-verifier.cpp
-  shard-block-retainer.cpp
   collator-scoreboard.cpp
   validator-registry-watcher.cpp
   impl/applied-ext-message-cleanup.cpp
@@ -126,7 +122,6 @@ set(VALIDATOR_SOURCE
   consensus/simplex/votes.cpp
   consensus/block-accepter.cpp
   consensus/block-producer.cpp
-  consensus/block-sync-overlay.cpp
   consensus/block-validator.cpp
   consensus/bridge.cpp
   consensus/bus.cpp
@@ -168,8 +163,8 @@ set(FULL_NODE_SOURCE
   full-node-custom-overlays.cpp
   full-node-serializer.hpp
   full-node-serializer.cpp
-  full-node-fast-sync-overlays.hpp
-  full-node-fast-sync-overlays.cpp
+  full-node-protected-overlays.hpp
+  full-node-protected-overlays.cpp
 
   net/download-block-new.hpp
   net/download-block-new.cpp
@@ -261,9 +256,9 @@ target_link_libraries(validator-disk PRIVATE validator-common validator-db)
 
 target_link_libraries(validator-hardfork PRIVATE validator-common validator-db)
 
-target_link_libraries(validator-hardfork PRIVATE ${MHD_LIBRARY} ${MHD_STATIC_LIBRARIES} tdactor adnl rldp2 tl_api dht tdfec overlay ton_db)
+target_link_libraries(validator-hardfork PRIVATE ${MHD_LIBRARY} ${MHD_STATIC_LIBRARIES} tdactor adnl tl_api dht tdfec overlay ton_db)
 
-target_link_libraries(full-node PRIVATE ${MHD_LIBRARY} ${MHD_STATIC_LIBRARIES} tdactor adnl rldp2 tl_api dht tdfec overlay ton_db)
+target_link_libraries(full-node PRIVATE ${MHD_LIBRARY} ${MHD_STATIC_LIBRARIES} tdactor adnl tl_api dht tdfec overlay ton_db)
 
 option(TON_USE_TONCENTER_RELAY "Build the optional Toncenter HTTPS relay" OFF)
 if(TON_USE_TONCENTER_RELAY)
