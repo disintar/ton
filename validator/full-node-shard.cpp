@@ -966,7 +966,7 @@ void FullNodeShardImpl::receive_query(adnl::AdnlNodeIdShort src, td::BufferSlice
 }
 
 void FullNodeShardImpl::receive_message(adnl::AdnlNodeIdShort src, td::BufferSlice data) {
-  auto B = fetch_tl_object<ton_api::tonNode_forgetPeer>(std::move(data), BroadcastSource::public_overlay, true);
+  auto B = fetch_tl_object<ton_api::tonNode_forgetPeer>(std::move(data), true);
   if (B.is_error()) {
     return;
   }
@@ -1027,7 +1027,7 @@ void FullNodeShardImpl::process_block_candidate_broadcast(PublicKeyHash src, ton
   }
   VLOG(FULL_NODE_DEBUG) << "Received newBlockCandidate from " << src << ": " << block_id;
   td::actor::send_closure(full_node_, &FullNode::process_block_candidate_broadcast, block_id, cc_seqno,
-                          validator_set_hash, std::move(data), true);
+                          validator_set_hash, std::move(data), BroadcastSource::public_overlay, true);
 }
 
 void FullNodeShardImpl::receive_broadcast(PublicKeyHash src, td::BufferSlice broadcast) {

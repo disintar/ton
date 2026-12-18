@@ -67,7 +67,7 @@ RocksDb RocksDb::clone() const {
   if (transaction_db_) {
     return RocksDb{transaction_db_, options_};
   }
-  return RocksDb{db_, options_};
+  return RocksDb{db_, options_, read_only_};
 }
 
 Result<RocksDb> RocksDb::open(std::string path, RocksDbOptions options, bool read_only) {
@@ -119,9 +119,13 @@ Result<RocksDb> RocksDb::open(std::string path, RocksDbOptions options, bool rea
     // Place your experimental options here
   }
 
-  if (options.no_transactions) {
+  if (read_only || options.no_transactions) {
     std::unique_ptr<rocksdb::DB> db;
-    TRY_STATUS(from_rocksdb(rocksdb::DB::Open(db_options, std::move(path), &db)));
+    if (read_only) {
+      TRY_STATUS(from_rocksdb(rocksdb::DB::OpenForReadOnly(db_options, path, &db)));
+    } else {
+      TRY_STATUS(from_rocksdb(rocksdb::DB::Open(db_options, path, &db)));
+    }
     return RocksDb(std::shared_ptr<rocksdb::DB>(std::move(db)), std::move(options), read_only);
   } else {
     rocksdb::OptimisticTransactionDB *db{nullptr};
@@ -132,14 +136,8 @@ Result<RocksDb> RocksDb::open(std::string path, RocksDbOptions options, bool rea
     rocksdb::OptimisticTransactionDBOptions occ_options;
     occ_options.validate_policy = rocksdb::OccValidationPolicy::kValidateSerial;
 
-    if (read_only) {
-//          const std::string kSecondaryPath = "/tmp/rocksdb_secondary/";
-          TRY_STATUS(from_rocksdb(rocksdb::OptimisticTransactionDB::OpenForReadOnly(
-                  db_options, std::move(path), column_families, &handles, reinterpret_cast<rocksdb::DB **>(&db))));
-      } else {
-          TRY_STATUS(from_rocksdb(rocksdb::OptimisticTransactionDB::Open(db_options, occ_options, std::move(path),
-                                                                         column_families, &handles, &db)));
-      }
+    TRY_STATUS(from_rocksdb(rocksdb::OptimisticTransactionDB::Open(db_options, occ_options, std::move(path),
+                                                                   column_families, &handles, &db)));
     CHECK(handles.size() == 1);
     // i can delete the handle since DBImpl is always holding a reference to
     // default column family

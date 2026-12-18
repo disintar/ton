@@ -19,6 +19,7 @@
 #pragma once
 
 #include "auto/tl/lite_api.h"
+#include "common/delay.h"
 #include "td/utils/tl_helpers.h"
 #include "tl-utils/lite-utils.hpp"
 #include "ton/ton-io.hpp"

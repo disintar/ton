@@ -130,10 +130,6 @@ std::string custom_overlay_sync_adnl_to_string(adnl::AdnlNodeIdShort id) {
   return PSTRING() << id;
 }
 
-CustomOverlaySyncSender custom_overlay_sync_sender(bool use_quic) {
-  return use_quic ? CustomOverlaySyncSender::Quic : CustomOverlaySyncSender::Rldp2;
-}
-
 CustomOverlaySyncResult custom_overlay_sync_result_from_status(const td::Status &error) {
   return error.code() == ErrorCode::timeout ? CustomOverlaySyncResult::Timeout : CustomOverlaySyncResult::Error;
 }

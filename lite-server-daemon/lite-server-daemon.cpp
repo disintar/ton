@@ -25,6 +25,7 @@
 #include <fstream>
 #include "auto/tl/lite_api.h"
 #include "adnl/utils.hpp"
+#include "quic/quic-sender.h"
 #include "tuple"
 #include "crypto/block/mc-config.h"
 #include "lite-server-config.hpp"
@@ -100,6 +101,7 @@ private:
   td::actor::ActorOwn<ton::validator::ValidatorManagerInterface> validator_manager_;
   td::actor::ActorOwn<ton::overlay::Overlays> overlay_manager_;
   td::actor::ActorOwn<ton::rldp2::Rldp> rldp2_;
+  td::actor::ActorOwn<ton::quic::QuicSender> quic_;
   td::actor::ActorOwn<ton::liteserver::LiteServerLimiter> lslimiter_;
 
   int to_load_keys = 0;
@@ -261,7 +263,9 @@ private:
         .max_packets = 1024,
         .max_data_size = 2 << 20,
     };
-    overlay_manager_ = ton::overlay::Overlays::create(db_root_, keyring_.get(), adnl_.get(),
+    auto peers = td::actor::actor_dynamic_cast<ton::adnl::AdnlPeerTable>(adnl_.get());
+    quic_ = td::actor::create_actor<ton::quic::QuicSender>("QuicSender", peers, keyring_.get());
+    overlay_manager_ = ton::overlay::Overlays::create(db_root_, keyring_.get(), adnl_.get(), quic_.get(),
                                                       dht_nodes_[default_dht_node_].get(), buffer_limits,
                                                       config_.overlay_prefix);
 
