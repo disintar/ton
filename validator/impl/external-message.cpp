@@ -182,15 +182,12 @@ void ExtMessageQ::run_message(td::Ref<ExtMessage> message, td::actor::ActorId<to
     return;
   }
 
-  auto root = message->root_cell();
-  block::gen::CommonMsgInfo::Record_ext_in_msg_info info;
-  tlb::unpack_cell_inexact(root, info);
   ton::StdSmcAddress addr = message->addr();
   ton::WorkchainId wc = message->wc();
 
   run_fetch_account_state(
       wc, addr, manager,
-      [promise = std::move(promise), msg_root = root, wc, addr, message](
+      [promise = std::move(promise), wc, addr, message = std::move(message)](
           td::Result<std::tuple<td::Ref<vm::CellSlice>, UnixTime, LogicalTime, std::unique_ptr<block::ConfigInfo>>>
               res) mutable {
         if (res.is_error()) {
@@ -209,7 +206,8 @@ void ExtMessageQ::run_message(td::Ref<ExtMessage> message, td::actor::ActorId<to
           return;
         }
         acc.block_lt = lt;
-        auto status = run_message_on_account(wc, &acc, utime, lt + 1, msg_root, *config);
+        TRY_RESULT_PROMISE(promise, exec_config, ExecutionConfig::create(*config, wc, utime, false));
+        auto status = run_message_on_account(wc, &acc, utime, lt + 1, message, *exec_config);
         if (status.is_ok()) {
           promise.set_value(std::move(message));
         } else {
